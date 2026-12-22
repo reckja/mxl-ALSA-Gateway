@@ -4,9 +4,15 @@
 //! plain unit tests: sample format conversion, drift control and block
 //! resampling, settings, and the port layout derived from the settings.
 
+pub mod capture;
 pub mod config;
 pub mod convert;
+pub mod engine;
 pub mod groups;
+pub mod http;
+pub mod ids;
+pub mod metrics;
+pub mod mxlio;
 pub mod resample;
 pub mod rt;
 pub mod servo;

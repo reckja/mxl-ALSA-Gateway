@@ -8,14 +8,16 @@ in one direction.
 Status: early development, the audio path is **planned** (see `IMPLEMENTATION_PLAN.md`);
 this build only validates its settings and exits, so a restart policy will loop until M1.
 
-- **Capture (planned):** records from the card and writes MXL audio flows (NMOS senders).
+- **Capture:** records from the card and writes MXL audio flows (NMOS senders).
 - **Playback (planned):** reads MXL audio flows and plays them on the card (NMOS receivers).
 - **Low latency (goal, not yet measured):** 1 ms commit blocks, `hw:` access, real-time threads, and a drift
   servo that follows the card's clock without continuous resampling.
 - **Open source:** MIT licence. Written in Rust.
 
-Status: early development (0.x). The settings, the sample conversion and the drift
-control exist and are tested. The audio path, NMOS and the probes follow, see
+Status: early development (0.x). **Capture** (card to MXL flows) and the probes
+(`/livez`, `/readyz`, `/metrics`) are implemented and tested with a simulated card
+and in CI against libmxl, but **not yet measured on hardware**. Playback, NMOS and
+the card controls follow, see
 [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md). Settings and labels may still
 change before 1.0.0.
 

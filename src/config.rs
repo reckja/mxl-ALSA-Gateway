@@ -146,10 +146,7 @@ impl Config {
         let output_domain_id = match get("MXL_OUTPUT_DOMAIN_ID") {
             Some(v) => Uuid::parse_str(v.trim())
                 .map_err(|_| format!("MXL_OUTPUT_DOMAIN_ID: '{}' is not a UUID", v.trim()))?,
-            None => Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("mxl-domain:{nmos_seed}").as_bytes(),
-            ),
+            None => crate::ids::derive_id(&nmos_seed, "mxl-output-domain"),
         };
         let scan_path = PathBuf::from(text("MXL_DOMAIN_SCAN_PATH", "/Volumes/mxl"));
         let output_domain_dir = match get("MXL_OUTPUT_DOMAIN_DIR") {

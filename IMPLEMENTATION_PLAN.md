@@ -28,7 +28,7 @@
 | D11 | Default commit size 48 samples (1 ms). The audio player uses 240. Smaller sizes are untested on the platform. | Measure; the smallest stable value is an open question. |
 | D12 | Ranges not in the audio player spec: `FIFO_TARGET_SAMPLES` 1 to 48000, `MXL_HISTORY_DURATION_NS` 1 ms to 10 s, `SHUTDOWN_TIMEOUT_S` 1 to 600, `NMOS_PORT` 1 to 65534. | Chosen to catch typos. Cross-checks: target >= commit + 2, history >= 2 x commit, `WEB_PORT` not equal to `NMOS_PORT` or `NMOS_PORT + 1`. |
 | D13 | `GATEWAY_RT_PRIORITY` accepts `off` and `0` as unset. | Matches the documented default. |
-| D14 | Domain id = UUIDv5 in the URL namespace of `mxl-domain:<seed>`. | Fixed here; changing it changes every id. |
+| D14 | Ids follow `mxl-nmos` `derive_id(seed, key)` (same namespace as the platform); domain id key `mxl-output-domain`, flow id key `output/<label>/mxl-flow`. | Keeps ids compatible with the audio player and mixer. |
 | D15 | Servo: at most one sample per block; a fill more than 4 blocks from the target asks for a resync (drop or pad, then `reset`). | With `COMMIT_SAMPLES` 4800 the correction is only about 200 ppm; keep commits small. |
 
 ## Platform contract V1 to V14
@@ -36,13 +36,13 @@
 | Rule | State | Evidence |
 | --- | --- | --- |
 | V1 Settings | partly met: environment, file, defaults, exit code 78; table in SPECIFICATION.md | `src/config.rs` |
-| V2 MXL domains and flows | open (M1) | |
+| V2 MXL domains and flows | implemented, untested on hardware (M1) | |
 | V3 NMOS identity | open (M2) | |
 | V4 Registry without DNS-SD | open (M2) | |
 | V5 IP literals only | open (M2) | |
-| V6 Ports | open (M1) | |
-| V7 Health and metrics | open (M1) | |
-| V8 Clean shutdown | open (M1) | |
+| V6 Ports | partly (M1: flows per port; NMOS ports in M2) | `src/groups.rs` |
+| V7 Health and metrics | implemented (M1) | |
+| V8 Clean shutdown | implemented (M1), exit 143 on SIGTERM | |
 | V9 IS-05 | open (M2) | |
 | V10 Export and import | N/A (D6) | |
 | V11 State and library | N/A (D6); `STATE_DIR` only | |
