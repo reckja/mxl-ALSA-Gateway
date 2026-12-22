@@ -1,0 +1,64 @@
+# Implementation plan
+
+## Milestones
+
+| # | Content | Acceptance |
+| --- | --- | --- |
+| M0 | Skeleton: licence, README, specification, CI, image, release workflow, deploy examples. Hardware-free core: settings, sample conversion, drift servo, block stretching, port layout. | CI green (test, mxl-integration, image). Unit tests cover the core. |
+| M1 | Capture to MXL: card thread, elastic buffer, writer thread on the TAI grid, MXL flow with `maxCommitBatchSizeHint`, `/livez`, `/readyz`, `/metrics`, clean shutdown. No NMOS. | A flow with the card's audio can be read by an MXL reader; no xruns in a one-hour run; latency measured. |
+| M2 | NMOS senders (`mxl-nmos`), stable ids from `NMOS_SEED`, IS-05, registry settings. | Connects to the mixer through the platform's controller. |
+| M3 | Playback from MXL: NMOS receivers, reader on the TAI grid, buffer and servo toward the card. | Loop test card out to card in with a measured round trip. |
+| M4 | Platform contract complete (V1 to V14 table), Helm and catalog values for the designer, release 1.0.0. | Table V1 to V14 without gaps. |
+| Later | Card controls (gain, phantom power), NMOS control, combined capture and playback, quiet-block corrections, widgets. | |
+
+## Deviations and proposals (numbered)
+
+| # | Topic | Decision needed from the owner |
+| --- | --- | --- |
+| D1 | Setting names: `ALSA_*`, `COMMIT_SAMPLES`, `CHANNEL_GROUPS`, `FIFO_TARGET_SAMPLES`, `GATEWAY_RT_PRIORITY`, `GATEWAY_CONFIG_FILE` | Confirm or rename before 1.0.0. |
+| D2 | Default ports: web 8210, NMOS 3362 | Confirm against the platform's port plan. |
+| D3 | Port labels `Capture <n>` and `Playback <n>` | Confirm; labels are a contract with the platform. |
+| D4 | Metric prefix `mxl_alsa_gateway_` | Confirm. |
+| D5 | V13 widgets: N/A until a web UI exists; a meter widget is a candidate | Decide later. |
+| D6 | V10, V11 export, import, library: N/A (no library, no database) | Confirm. |
+| D7 | Language Rust, with `mxl`, `mxl-sys` and `mxl-nmos` as in the audio player and the mixer | None, same as the platform's Rust functions. |
+| D8 | Design "A": card and platform decoupled by an elastic buffer and a TAI-clocked writer | Confirm; design "B" (commit directly from the card wake-up) is measured later. |
+| D9 | One instance per device and direction | Confirm. |
+| D10 | How the sound card reaches the pod (device plugin, node selector, catalog entry) | Agree with the platform operator. The catalog repository was not reachable when this was written. |
+| D11 | Default commit size 48 samples (1 ms). The audio player uses 240. Smaller sizes are untested on the platform. | Measure; the smallest stable value is an open question. |
+| D12 | Ranges not in the audio player spec: `FIFO_TARGET_SAMPLES` 1 to 48000, `MXL_HISTORY_DURATION_NS` 1 ms to 10 s, `SHUTDOWN_TIMEOUT_S` 1 to 600, `NMOS_PORT` 1 to 65534. | Chosen to catch typos. Cross-checks: target >= commit + 2, history >= 2 x commit, `WEB_PORT` not equal to `NMOS_PORT` or `NMOS_PORT + 1`. |
+| D13 | `GATEWAY_RT_PRIORITY` accepts `off` and `0` as unset. | Matches the documented default. |
+| D14 | Domain id = UUIDv5 in the URL namespace of `mxl-domain:<seed>`. | Fixed here; changing it changes every id. |
+| D15 | Servo: at most one sample per block; a fill more than 4 blocks from the target asks for a resync (drop or pad, then `reset`). | With `COMMIT_SAMPLES` 4800 the correction is only about 200 ppm; keep commits small. |
+
+## Platform contract V1 to V14
+
+| Rule | State | Evidence |
+| --- | --- | --- |
+| V1 Settings | partly met: environment, file, defaults, exit code 78; table in SPECIFICATION.md | `src/config.rs` |
+| V2 MXL domains and flows | open (M1) | |
+| V3 NMOS identity | open (M2) | |
+| V4 Registry without DNS-SD | open (M2) | |
+| V5 IP literals only | open (M2) | |
+| V6 Ports | open (M1) | |
+| V7 Health and metrics | open (M1) | |
+| V8 Clean shutdown | open (M1) | |
+| V9 IS-05 | open (M2) | |
+| V10 Export and import | N/A (D6) | |
+| V11 State and library | N/A (D6); `STATE_DIR` only | |
+| V12 Real time and resources | partly met: CPU plan, capability raise, image `setcap` | `src/rt.rs`, `docker/Dockerfile` |
+| V13 Widgets | N/A for now (D5) | |
+| V14 Acceptance | open | |
+
+## What was measured on hardware
+
+Nothing yet. Every statement about latency in the documentation is a goal until a
+measurement is listed here.
+
+## Open technical questions
+
+- Smallest stable commit size and the latency it gives.
+- Error codes of the MXL writer and reader for an index that is too early or too late
+  (the Rust crate reports them as text only).
+- How the mixer behaves when a source corrects its clock with a one-sample stretch
+  (it conceals gaps; the effect of a stretch is untested).

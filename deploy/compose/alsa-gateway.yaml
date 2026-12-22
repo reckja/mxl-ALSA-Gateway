@@ -1,0 +1,40 @@
+# Service block for the mxl-stack single-host compose file (LeeO86/mxl-stack).
+# Copy it under `services:`. It uses the anchors of that file (*nmos, *mxl-root).
+#
+# GATEWAY_IMAGE: the released image, pinned by digest, for example
+#   ghcr.io/<owner>/mxl-alsa-gateway@sha256:<digest>
+# Ports: web 8210, NMOS 3362 (proposed, see IMPLEMENTATION_PLAN.md D2).
+# The device must be the card to use; `group_add` gives access to /dev/snd.
+
+  alsa-gateway-card1-capture:
+    image: ${GATEWAY_IMAGE:?set GATEWAY_IMAGE to a released, digest-pinned image}
+    network_mode: host
+    user: "1000:1000"
+    group_add: ["29"]                # audio
+    devices:
+      - /dev/snd:/dev/snd            # narrow this to the nodes of one card when you can
+    depends_on: [registry]
+    cap_add: [SYS_NICE]              # SCHED_FIFO for the audio threads
+    # Do not set `no-new-privileges`: it disables the file capability (setcap) of the binary.
+    read_only: true                  # writable: /config, the MXL root and /tmp
+    tmpfs: [/tmp]
+    environment:
+      <<: [*nmos]
+      NMOS_SEED: ${STACK_ID:-stack}-card1-capture
+      NMOS_LABEL: Card 1 capture
+      ALSA_DEVICE: "hw:CARD=Example,DEV=0"
+      ALSA_DIRECTION: capture
+      ALSA_CHANNELS: "8"
+      CHANNEL_GROUPS: "2,2,2,2"
+      MXL_OUTPUT_DOMAIN_DIR: /Volumes/mxl/alsa-card1-capture
+      STATE_DIR: /config
+      GATEWAY_RT_PRIORITY: "49"      # keep below 50 (kernel IRQ threads)
+      WEB_PORT: "8210"
+      NMOS_PORT: "3362"
+    volumes:
+      - *mxl-root
+      - gateway-config:/config
+    restart: unless-stopped
+
+# add to the top-level `volumes:` of your stack:
+#   gateway-config: {}

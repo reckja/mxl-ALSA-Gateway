@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes are listed here. The format follows Keep a Changelog, the
+versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
+
+## [Unreleased]
+
+### Added
+- Project skeleton: specification, implementation plan, CI, container image and
+  release workflow, deployment examples.
+- Settings from the environment and an optional JSON file (exit code 78 on error).
+- Sample format conversion between ALSA interleaved integers and MXL planar `f32`.
+- Drift servo and block stretching for the clock difference between card and platform.
+- Port layout from `CHANNEL_GROUPS`.
+- Cross-checks between settings; servo anti-windup and resync request.
