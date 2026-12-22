@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # MXL pin: dmf-mxl/mxl release/v1.1 218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7, fabrics off.
 
-FROM ubuntu:24.04 AS mxl
+FROM ubuntu:26.04 AS mxl
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build git curl ca-certificates zip unzip tar pkg-config uuid-dev python3 \
     && rm -rf /var/lib/apt/lists/*
@@ -9,7 +9,7 @@ COPY scripts/build-mxl.sh /usr/local/bin/build-mxl.sh
 RUN VCPKG_ROOT=/opt/vcpkg MXL_BUILD_DIR=/tmp/mxl /usr/local/bin/build-mxl.sh /opt/mxl \
     && rm -rf /tmp/mxl /opt/vcpkg/buildtrees /opt/vcpkg/downloads
 
-FROM ubuntu:24.04 AS build
+FROM ubuntu:26.04 AS build
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential cmake curl ca-certificates git pkg-config clang libclang-dev libasound2-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -21,7 +21,7 @@ COPY src ./src
 RUN cargo build --release --locked --bins \
     && install -m 0755 target/release/mxl-alsa-gateway /usr/local/bin/
 
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:26.04 AS runtime
 ARG VERSION=0.0.1
 ARG REVISION=unknown
 ARG MXL_REVISION=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
