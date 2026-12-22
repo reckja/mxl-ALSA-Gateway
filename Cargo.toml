@@ -1,0 +1,20 @@
+[package]
+name = "mxl-alsa-gateway"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+description = "Gateway between local ALSA audio interfaces and MXL audio flows"
+license = "MIT"
+repository = "https://github.com/reckja/mxl-alsa-gateway"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde_json = "1.0"
+uuid = { version = "1.23", features = ["v5"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[profile.release]
+debug = 1

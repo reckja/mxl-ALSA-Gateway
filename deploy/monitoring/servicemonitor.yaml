@@ -1,0 +1,15 @@
+# Prometheus Operator: scrapes /metrics of the gateway (service `alsa-gateway-card1-capture`, port `web`).
+# Placeholders only: adjust namespace and labels to your Prometheus.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: alsa-gateway
+spec:
+  selector:
+    matchLabels: {app: alsa-gateway-card1-capture}
+  namespaceSelector:
+    any: false
+  endpoints:
+    - port: web
+      path: /metrics
+      interval: 15s

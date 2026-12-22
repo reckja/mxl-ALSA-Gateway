@@ -1,2 +1,89 @@
-# mxl-ALSA-Gateway
-Gateway for Audio Interfaces direct on the Maschine to MXL
+# mxl-alsa-gateway
+
+Gateway between local ALSA audio interfaces (USB or PCIe) and audio flows of the
+[MXL](https://github.com/dmf-mxl/mxl) platform. It is the audio-hardware
+counterpart of the ST 2110 and SRT gateways: one container serves one sound card
+in one direction.
+
+- **Capture:** records from the card and writes MXL audio flows (NMOS senders).
+- **Playback:** reads MXL audio flows and plays them on the card (NMOS receivers).
+- **Low latency:** 1 ms commit blocks, `hw:` access, real-time threads, and a drift
+  servo that follows the card's clock without continuous resampling.
+- **Open source:** MIT licence. Written in Rust.
+
+Status: early development (0.x). The settings, the sample conversion and the drift
+control exist and are tested. The audio path, NMOS and the probes follow, see
+[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md). Settings and labels may still
+change before 1.0.0.
+
+The normative description is [`SPECIFICATION.md`](SPECIFICATION.md).
+
+## How it works
+
+```
+capture:   sound card --(card thread)--> elastic buffer --(writer thread, TAI grid)--> MXL flow
+playback:  MXL flow --(reader thread, TAI grid)--> elastic buffer --(card thread)--> sound card
+```
+
+The card runs on its own clock, the platform on PTP/TAI time. A servo keeps the
+buffer between them at a target fill and corrects the difference by at most one
+sample per commit block. A block without correction is copied bit for bit.
+MXL runs at 48 kHz float32, so the card MUST run at 48 kHz.
+
+## Settings
+
+All settings are environment variables; a JSON file with the same keys can be
+named in `GATEWAY_CONFIG_FILE` (environment wins over the file, the file over the
+default). An invalid value ends the process with exit code 78. The full table with
+all defaults is in [`SPECIFICATION.md`](SPECIFICATION.md), section 3. The most
+important ones:
+
+| Setting | Meaning |
+| --- | --- |
+| `ALSA_DEVICE` | ALSA PCM name, for example `hw:CARD=Example,DEV=0` |
+| `ALSA_DIRECTION` | `capture` or `playback` |
+| `ALSA_CHANNELS` | channels of the device |
+| `CHANNEL_GROUPS` | channels per MXL flow, for example `2,2,2,2` |
+| `COMMIT_SAMPLES` | samples per MXL commit (default 48 = 1 ms) |
+| `ALSA_PERIOD_FRAMES` | ALSA period size (default 48) |
+| `GATEWAY_RT_PRIORITY` | real-time priority 1 to 49 (default off) |
+
+Example:
+
+```sh
+docker run --rm --device /dev/snd --group-add audio \
+  -e ALSA_DEVICE=hw:CARD=Example,DEV=0 -e ALSA_DIRECTION=capture \
+  -e ALSA_CHANNELS=8 -e CHANNEL_GROUPS=2,2,2,2 \
+  -v /var/lib/mxl:/Volumes/mxl \
+  ghcr.io/reckja/mxl-alsa-gateway@sha256:<digest>
+```
+
+## Build
+
+```sh
+sudo apt-get install -y libasound2-dev libclang-dev
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all
+```
+
+libmxl is built separately at the platform pin with `scripts/build-mxl.sh` (it
+needs vcpkg and CMake) and is loaded at run time. The container image
+(`docker/Dockerfile`) contains it.
+
+## Deployment
+
+Examples for Kubernetes, Docker Compose and Prometheus are in `deploy/`. They use
+placeholders only. Images are published to `ghcr.io/reckja/mxl-alsa-gateway`; the
+platform pulls them by digest, which each release lists in `image-digest.txt`.
+
+## Contributing
+
+Read [`AGENTS.md`](AGENTS.md) and [`SPECIFICATION.md`](SPECIFICATION.md). Every
+change goes through a pull request with green CI. Keep secrets, real host names and
+addresses out of the repository.
+
+## Licence
+
+MIT, see [`LICENSE`](LICENSE). Third-party components are listed in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

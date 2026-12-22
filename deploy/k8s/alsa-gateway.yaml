@@ -1,0 +1,104 @@
+# Example Deployment for the MXL ALSA Gateway (one pod per sound card).
+# Placeholders only: replace image, addresses, resource names and node labels.
+#
+# Device access: the pod needs the device nodes of ONE card, not the whole /dev/snd.
+# The example uses a device plugin resource (for instance the generic device plugin
+# configured with a group of /dev/snd/controlC<n> and /dev/snd/pcmC<n>D<m>c|p).
+# The device nodes belong to the group `audio` (gid 29 on most systems): add it as
+# a supplemental group. A node selector keeps the pod on the node with the card.
+#
+# Real time: the image carries `cap_sys_nice+p` as a file capability. Kubernetes puts
+# SYS_NICE only in the bounding set of a non-root process, so the gateway raises it
+# itself at start. This needs `allowPrivilegeEscalation: true`: with `false` the
+# kernel ignores file capabilities (no_new_privs) and the audio threads stay on
+# SCHED_OTHER.
+#
+# CPU: requests = limits with whole CPUs (even number, at least 2) give Guaranteed
+# QoS. A CPU limit without Guaranteed QoS is throttled, which breaks real time.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alsa-gateway-card1-capture
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # one writer per MXL domain and one user per sound card
+  selector:
+    matchLabels:
+      app: alsa-gateway-card1-capture
+  template:
+    metadata:
+      labels:
+        app: alsa-gateway-card1-capture
+    spec:
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        hardware/alsa-card1: "true"       # placeholder label of the node with the card
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        supplementalGroups: [29]          # audio
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alsa-gateway
+          image: ghcr.io/example/mxl-alsa-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ports:
+            - {name: web, containerPort: 8210}
+            - {name: nmos, containerPort: 3362}
+          env:
+            - {name: ALSA_DEVICE, value: "hw:CARD=Example,DEV=0"}
+            - {name: ALSA_DIRECTION, value: capture}
+            - {name: ALSA_CHANNELS, value: "8"}
+            - {name: CHANNEL_GROUPS, value: "2,2,2,2"}
+            - {name: COMMIT_SAMPLES, value: "48"}
+            - {name: NMOS_SEED, value: "example-card1-capture"}
+            - {name: NMOS_LABEL, value: "Card 1 capture"}
+            - {name: STATE_DIR, value: /config}
+            - {name: MXL_DOMAIN_SCAN_PATH, value: /Volumes/mxl}
+            - {name: MXL_OUTPUT_DOMAIN_DIR, value: /Volumes/mxl/alsa-card1-capture}
+            - {name: NMOS_REGISTRY_ADDRESS, value: "192.0.2.10"}
+            - {name: NMOS_REGISTRY_PORT, value: "3210"}
+            - {name: GATEWAY_RT_PRIORITY, value: "49"}    # below the kernel IRQ threads (50)
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: true   # needed for the file capability, see above
+            capabilities:
+              drop: [ALL]
+              add: [SYS_NICE]
+          resources:
+            requests: {cpu: "2", memory: 256Mi, example.com/alsa-card1: "1"}
+            limits:   {cpu: "2", memory: 256Mi, example.com/alsa-card1: "1"}
+          livenessProbe:
+            httpGet: {path: /livez, port: web}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: web}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /config}
+            - {name: mxl-root, mountPath: /Volumes/mxl}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          emptyDir: {}
+        - name: mxl-root
+          hostPath: {path: /var/lib/mxl, type: Directory}   # the MXL domains of this node
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+---
+# The web port (probes, /metrics) inside the cluster. Placeholders only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: alsa-gateway-card1-capture
+  labels:
+    app: alsa-gateway-card1-capture
+spec:
+  selector:
+    app: alsa-gateway-card1-capture
+  ports:
+    - {name: web, port: 8210, targetPort: web}
