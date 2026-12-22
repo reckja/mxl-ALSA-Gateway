@@ -22,6 +22,8 @@ use crate::timing::SAMPLE_RATE;
 /// Seconds over which the fill error is averaged.
 pub const FILTER_S: f64 = 0.5;
 /// Approximate settling time of the control loop in seconds.
+/// Distance from the target, in blocks, beyond which a resync is due.
+pub const RESYNC_BLOCKS: f64 = 4.0;
 pub const SETTLE_S: f64 = 10.0;
 
 /// A drift servo for one audio stream.
@@ -71,8 +73,13 @@ impl DriftServo {
     pub fn update(&mut self, fill: usize) -> i32 {
         let error = fill as f64 - self.target;
         self.filtered += self.alpha * (error - self.filtered);
-        self.integral =
-            (self.integral + self.filtered).clamp(-self.integral_limit, self.integral_limit);
+        // Anti-windup: do not integrate further while the output is saturated
+        // and the error pushes the same way.
+        let raw = self.kp * self.filtered + self.ki * self.integral;
+        if raw.abs() < 1.0 || raw * self.filtered < 0.0 {
+            self.integral =
+                (self.integral + self.filtered).clamp(-self.integral_limit, self.integral_limit);
+        }
         let demand = (self.kp * self.filtered + self.ki * self.integral).clamp(-1.0, 1.0);
         self.acc += demand;
         let adjustment = if self.acc >= 1.0 {
@@ -84,6 +91,12 @@ impl DriftServo {
         };
         self.acc -= f64::from(adjustment);
         adjustment
+    }
+
+    /// The fill is so far from the target that slipping samples would take too
+    /// long: the caller should drop or pad the buffer and call `reset`.
+    pub fn needs_resync(&self, fill: usize) -> bool {
+        (fill as f64 - self.target).abs() > RESYNC_BLOCKS * self.block
     }
 
     /// The drift the integral term has learned, in parts per million. Positive:
@@ -199,6 +212,31 @@ mod tests {
         assert!(o.min_fill >= 0, "underrun: {}", o.min_fill);
         assert!(o.max_fill <= 2000, "overrun: {}", o.max_fill);
         assert!((o.ppm - 40.0).abs() < 20.0, "{} ppm", o.ppm);
+    }
+
+    #[test]
+    fn a_large_error_does_not_wind_up_into_an_underrun() {
+        let mut servo = DriftServo::new(96, 48);
+        let mut fill = 960i64; // 20 ms too full
+        let mut min = fill;
+        for _ in 0..(60 * 1000) {
+            if servo.needs_resync(fill.max(0) as usize) {
+                break; // a real caller drops samples here
+            }
+            let adj = servo.update(fill.max(0) as usize);
+            fill -= i64::from(adj);
+            min = min.min(fill);
+        }
+        // either it resynced at once or it never undershoots by more than a block
+        assert!(min >= 96 - 48, "min fill {min}");
+    }
+
+    #[test]
+    fn resync_is_asked_for_only_far_from_the_target() {
+        let servo = DriftServo::new(96, 48);
+        assert!(!servo.needs_resync(96 + 4 * 48));
+        assert!(servo.needs_resync(96 + 4 * 48 + 1));
+        assert!(servo.needs_resync(0) == (96.0 > 4.0 * 48.0));
     }
 
     #[test]

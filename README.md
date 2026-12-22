@@ -5,9 +5,12 @@ Gateway between local ALSA audio interfaces (USB or PCIe) and audio flows of the
 counterpart of the ST 2110 and SRT gateways: one container serves one sound card
 in one direction.
 
-- **Capture:** records from the card and writes MXL audio flows (NMOS senders).
-- **Playback:** reads MXL audio flows and plays them on the card (NMOS receivers).
-- **Low latency:** 1 ms commit blocks, `hw:` access, real-time threads, and a drift
+Status: early development, the audio path is **planned** (see `IMPLEMENTATION_PLAN.md`);
+this build only validates its settings and exits, so a restart policy will loop until M1.
+
+- **Capture (planned):** records from the card and writes MXL audio flows (NMOS senders).
+- **Playback (planned):** reads MXL audio flows and plays them on the card (NMOS receivers).
+- **Low latency (goal, not yet measured):** 1 ms commit blocks, `hw:` access, real-time threads, and a drift
   servo that follows the card's clock without continuous resampling.
 - **Open source:** MIT licence. Written in Rust.
 

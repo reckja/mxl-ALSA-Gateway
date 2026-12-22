@@ -140,8 +140,10 @@ card from the buffer.
   of the flow keeps moving and readers do not re-open the flow (the mixer treats
   a head that stands still for 2 s as stalled). `/readyz` reports the loss. The
   card thread tries to reopen the device.
-- **Clock jump of more than the history:** the grid restarts and `clock_jumps`
-  counts.
+- **Clock jump:** the writer index of a flow never moves backwards (section 4).
+  If the clock steps back, the writer waits until it passes the last committed
+  index (committing nothing) and counts `clock_jumps`; if the wait would exceed
+  the history, it recreates the flow. A step forward is filled with silence.
 
 ### 5.4 Rules for the audio threads
 

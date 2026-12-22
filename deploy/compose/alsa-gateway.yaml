@@ -33,4 +33,8 @@
       NMOS_PORT: "3362"
     volumes:
       - *mxl-root
+      - gateway-config:/config
     restart: unless-stopped
+
+# add to the top-level `volumes:` of your stack:
+#   gateway-config: {}

@@ -26,6 +26,10 @@
 | D9 | One instance per device and direction | Confirm. |
 | D10 | How the sound card reaches the pod (device plugin, node selector, catalog entry) | Agree with the platform operator. The catalog repository was not reachable when this was written. |
 | D11 | Default commit size 48 samples (1 ms). The audio player uses 240. Smaller sizes are untested on the platform. | Measure; the smallest stable value is an open question. |
+| D12 | Ranges not in the audio player spec: `FIFO_TARGET_SAMPLES` 1 to 48000, `MXL_HISTORY_DURATION_NS` 1 ms to 10 s, `SHUTDOWN_TIMEOUT_S` 1 to 600, `NMOS_PORT` 1 to 65534. | Chosen to catch typos. Cross-checks: target >= commit + 2, history >= 2 x commit, `WEB_PORT` not equal to `NMOS_PORT` or `NMOS_PORT + 1`. |
+| D13 | `GATEWAY_RT_PRIORITY` accepts `off` and `0` as unset. | Matches the documented default. |
+| D14 | Domain id = UUIDv5 in the URL namespace of `mxl-domain:<seed>`. | Fixed here; changing it changes every id. |
+| D15 | Servo: at most one sample per block; a fill more than 4 blocks from the target asks for a resync (drop or pad, then `reset`). | With `COMMIT_SAMPLES` 4800 the correction is only about 200 ppm; keep commits small. |
 
 ## Platform contract V1 to V14
 

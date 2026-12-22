@@ -65,7 +65,7 @@ impl Config {
 
     /// Read the process environment (and the file it names).
     pub fn load() -> Result<Self, String> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        Self::from_lookup(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
     }
 
     /// Settings from a lookup function (the environment, in tests a map).
@@ -75,7 +75,7 @@ impl Config {
             Some(path) => read_file(path.trim())?,
             None => HashMap::new(),
         };
-        let get = |name: &str| nonblank(env(name)).or_else(|| file.get(name).cloned());
+        let get = |name: &str| nonblank(env(name)).or_else(|| nonblank(file.get(name).cloned()));
         let text = |name: &str, default: &str| -> String {
             get(name).map_or_else(|| default.to_string(), |v| v.trim().to_string())
         };
@@ -158,10 +158,11 @@ impl Config {
         };
         let rt_priority = match get("GATEWAY_RT_PRIORITY") {
             None => None,
+            Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0") => None,
             Some(_) => Some(number("GATEWAY_RT_PRIORITY", 0, 1, 49)? as u8),
         };
 
-        Ok(Config {
+        let config = Config {
             alsa_device,
             direction,
             alsa_channels,
@@ -188,7 +189,38 @@ impl Config {
             cleanup_on_exit: flag("MXL_CLEANUP_ON_EXIT", false)?,
             shutdown_timeout: Duration::from_secs(number("SHUTDOWN_TIMEOUT_S", 10, 1, 600)?),
             rt_priority,
-        })
+        };
+        config.check()?;
+        Ok(config)
+    }
+
+    /// Rules that involve more than one setting.
+    fn check(&self) -> Result<(), String> {
+        // The servo reads the buffer after a block of up to COMMIT samples, and
+        // the stretch needs one sample of lookahead.
+        let min_target = self.commit_samples + 2;
+        if self.fifo_target_samples() < min_target {
+            return Err(format!(
+                "FIFO_TARGET_SAMPLES: {} is below COMMIT_SAMPLES + 2 ({min_target})",
+                self.fifo_target_samples()
+            ));
+        }
+        // A reader may look back at most half of the history (SPECIFICATION.md 4).
+        let needed_ns = u64::from(self.commit_samples) * 2 * 1_000_000_000 / 48_000;
+        if self.history_ns < needed_ns {
+            return Err(format!(
+                "MXL_HISTORY_DURATION_NS: {} is below twice COMMIT_SAMPLES ({needed_ns} ns)",
+                self.history_ns
+            ));
+        }
+        let ws = u32::from(self.nmos_port) + 1;
+        if u32::from(self.web_port) == u32::from(self.nmos_port) || u32::from(self.web_port) == ws {
+            return Err(format!(
+                "WEB_PORT {} collides with NMOS_PORT {} or its WebSocket port {ws}",
+                self.web_port, self.nmos_port
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -203,6 +235,7 @@ fn read_file(path: &str) -> Result<HashMap<String, String>, String> {
         .ok_or_else(|| format!("GATEWAY_CONFIG_FILE {path}: not a JSON object"))?;
     Ok(object
         .iter()
+        .filter(|(_, v)| !v.is_null())
         .map(|(k, v)| {
             let text = match v {
                 serde_json::Value::String(s) => s.clone(),
@@ -250,6 +283,61 @@ mod tests {
             .output_domain_dir
             .to_string_lossy()
             .ends_with(&format!("{}.mxl-domain", c.output_domain_id)));
+    }
+
+    fn with(extra: &[(&str, &str)]) -> Result<Config, String> {
+        let mut all = MINIMAL.to_vec();
+        all.extend_from_slice(extra);
+        Config::from_lookup(lookup(&all))
+    }
+
+    #[test]
+    fn cross_checks_refuse_unusable_combinations() {
+        assert!(with(&[("COMMIT_SAMPLES", "4800"), ("FIFO_TARGET_SAMPLES", "1")]).is_err());
+        assert!(with(&[
+            ("MXL_HISTORY_DURATION_NS", "1000000"),
+            ("COMMIT_SAMPLES", "480")
+        ])
+        .is_err());
+        assert!(with(&[("WEB_PORT", "3362")]).is_err());
+        assert!(with(&[("WEB_PORT", "3363")]).is_err());
+        assert!(with(&[("COMMIT_SAMPLES", "480"), ("FIFO_TARGET_SAMPLES", "600")]).is_ok());
+    }
+
+    #[test]
+    fn rt_priority_off_and_zero_mean_unset() {
+        assert_eq!(
+            with(&[("GATEWAY_RT_PRIORITY", "off")]).unwrap().rt_priority,
+            None
+        );
+        assert_eq!(
+            with(&[("GATEWAY_RT_PRIORITY", "0")]).unwrap().rt_priority,
+            None
+        );
+        assert_eq!(
+            with(&[("GATEWAY_RT_PRIORITY", "20")]).unwrap().rt_priority,
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn blank_and_null_file_values_count_as_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        std::fs::write(
+            &path,
+            r#"{"ALSA_DEVICE":"","ALSA_DIRECTION":"capture","ALSA_CHANNELS":2,"NMOS_LABEL":null}"#,
+        )
+        .unwrap();
+        let p = path.to_string_lossy().to_string();
+        let err = Config::from_lookup(lookup(&[("GATEWAY_CONFIG_FILE", p.as_str())])).unwrap_err();
+        assert!(err.contains("ALSA_DEVICE"), "{err}");
+        let c = Config::from_lookup(lookup(&[
+            ("GATEWAY_CONFIG_FILE", p.as_str()),
+            ("ALSA_DEVICE", "hw:0"),
+        ]))
+        .unwrap();
+        assert_eq!(c.nmos_label, "ALSA Gateway");
     }
 
     #[test]

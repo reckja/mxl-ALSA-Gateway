@@ -12,3 +12,4 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 - Sample format conversion between ALSA interleaved integers and MXL planar `f32`.
 - Drift servo and block stretching for the clock difference between card and platform.
 - Port layout from `CHANNEL_GROUPS`.
+- Cross-checks between settings; servo anti-windup and resync request.
