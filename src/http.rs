@@ -10,7 +10,10 @@ use crate::metrics::Metrics;
 
 pub fn response(path: &str, metrics: &Metrics) -> (u16, &'static str, String) {
     match path {
-        "/livez" => (200, "text/plain", "ok\n".into()),
+        "/livez" => {
+            let (alive, text) = metrics.liveness(crate::timing::tai_ns());
+            (if alive { 200 } else { 503 }, "text/plain", text)
+        }
         "/readyz" => {
             let (ready, body) = metrics.readiness();
             (if ready { 200 } else { 503 }, "application/json", body)
@@ -33,8 +36,8 @@ pub fn serve(listener: TcpListener, metrics: Arc<Metrics>, stop: Arc<AtomicBool>
     while !stop.load(Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
                 let mut buf = [0u8; 1024];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]);

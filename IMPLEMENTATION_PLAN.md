@@ -55,6 +55,15 @@
 Nothing yet. Every statement about latency in the documentation is a goal until a
 measurement is listed here.
 
+## Known gaps of M1 (from review)
+
+- A clock step back of more than the history is waited out; the flow is not recreated (SPECIFICATION.md 5.3).
+- Logging from the audio threads is rate limited but not lock free.
+- No CPU pinning yet; metrics for state, corrections and errors by cause are partial.
+- A xrun is counted, but the FIFO is not flushed; the servo corrects the shift.
+- `S24_LE` (4 byte) cards fall back to `S16_LE`; set `ALSA_FORMAT` where needed.
+- The shutdown waits at most `SHUTDOWN_TIMEOUT_S` for the threads.
+
 ## Open technical questions
 
 - Smallest stable commit size and the latency it gives.

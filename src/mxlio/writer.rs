@@ -175,7 +175,7 @@ impl Drop for SamplesWriter {
 }
 
 impl crate::engine::BlockSink for SamplesWriter {
-    fn write(&mut self, head: u64, count: usize, planes: &[&[f32]]) -> Result<(), String> {
+    fn write(&mut self, head: u64, count: usize, planes: &[Vec<f32>]) -> Result<(), String> {
         if planes.len() != self.channels || planes.iter().any(|p| p.len() < count) {
             return Err("block does not match the flow's channels".into());
         }

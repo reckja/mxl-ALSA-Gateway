@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
-use mxl_alsa_gateway::capture::{run_card, CardConfig};
+use mxl_alsa_gateway::capture::{run_card, Card, CardConfig, OpenError};
 use mxl_alsa_gateway::config::{Config, MXL_REVISION};
 use mxl_alsa_gateway::engine::{fifo, run_writer, BlockMaker, Port, WriterConfig};
 use mxl_alsa_gateway::groups::{ports, Direction};
@@ -68,9 +68,7 @@ fn run() -> Result<u8, (u8, String)> {
 
     // the platform check: CLOCK_TAI must be CLOCK_REALTIME plus 37 s
     let offset = timing::tai_offset_s();
-    metrics
-        .tai_offset_s
-        .store(offset, std::sync::atomic::Ordering::Relaxed);
+    metrics.tai_offset_s.store(offset, Relaxed);
     metrics.clock_ok.store(offset == 37, Relaxed);
     if offset != 37 {
         tracing::error!("CLOCK_TAI - CLOCK_REALTIME is {offset} s, expected 37 s; MXL time is wrong on this host");
@@ -96,6 +94,32 @@ fn run() -> Result<u8, (u8, String)> {
             }
             Err(e) => tracing::warn!("capability check failed: {e}"),
         }
+    }
+
+    // Probe the card once: a rate, format or channel count it cannot do is a
+    // configuration error (exit 78); a missing or busy card is retried by the card thread.
+    let card_config = CardConfig {
+        device: config.alsa_device.clone(),
+        channels: config.alsa_channels,
+        format: config.format,
+        period_frames: config.period_frames,
+        periods: config.periods,
+    };
+    let mut period = config.period_frames as usize;
+    match Card::open(&card_config) {
+        Ok(card) => {
+            period = card.period;
+            tracing::info!(
+                "card probe: {} ch, {}, period {} frames",
+                card.channels,
+                card.format.name(),
+                card.period
+            );
+        }
+        Err(OpenError::Config(e)) => {
+            return Err((EXIT_CONFIG, format!("{}: {e}", config.alsa_device)))
+        }
+        Err(OpenError::Missing(e)) => tracing::warn!("card not available yet: {e}"),
     }
 
     // MXL: library, own output domain, one flow per port
@@ -132,6 +156,21 @@ fn run() -> Result<u8, (u8, String)> {
         let writer = instance
             .create_samples_writer(&def, config.commit_samples)
             .map_err(|e| (EXIT_UNAVAILABLE, format!("flow {}: {e}", port.label)))?;
+        if !writer.created
+            && (writer.commit_hint != config.commit_samples
+                || writer.channels != port.channels as usize)
+        {
+            return Err((
+                EXIT_UNAVAILABLE,
+                format!(
+                    "flow {flow} of {} exists with {} channels and commit hint {}; remove {} and restart",
+                    port.label,
+                    writer.channels,
+                    writer.commit_hint,
+                    config.output_domain_dir.display()
+                ),
+            ));
+        }
         tracing::info!(
             "flow {flow} for {} ({} ch, ring {} samples, commit hint {})",
             port.label,
@@ -147,18 +186,13 @@ fn run() -> Result<u8, (u8, String)> {
     metrics.flows_ready.store(true, Relaxed);
 
     // card thread and writer thread
-    let target = config.fifo_target_samples() as usize;
+    let target = config
+        .fifo_target
+        .map_or(config.commit_samples as usize + period, |t| t as usize);
     let commit = config.commit_samples as usize;
     let channels = config.alsa_channels as usize;
     let (producer, consumer) = fifo((target * 8).max(4800), channels);
     let card_ok = Arc::new(AtomicBool::new(false));
-    let card_config = CardConfig {
-        device: config.alsa_device.clone(),
-        channels: config.alsa_channels,
-        format: config.format,
-        period_frames: config.period_frames,
-        periods: config.periods,
-    };
     let card = {
         let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
         let priority = config.rt_priority;
@@ -174,20 +208,41 @@ fn run() -> Result<u8, (u8, String)> {
                     tracing::warn!("writer thread: SCHED_FIFO {p} failed: {e}");
                 }
             }
-            let maker = BlockMaker::new(consumer, channels, commit, target);
+            let maker = BlockMaker::new(consumer, channels, commit, target, period);
             run_writer(&WriterConfig { commit }, maker, port_list, &m, &ok, &s);
         })
     };
     tracing::info!("running: {} -> MXL", config.alsa_device);
 
+    let mut failure = None;
     while !TERM.load(Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));
+        if writer.is_finished() || card.is_finished() || web.is_finished() {
+            failure = Some("an audio or web thread ended unexpectedly".to_string());
+            break;
+        }
     }
     tracing::info!("stopping");
     stop.store(true, Relaxed);
-    let _ = writer.join();
-    let _ = card.join();
-    let _ = web.join();
+    // wait for the threads, but not longer than SHUTDOWN_TIMEOUT_S
+    let deadline = std::time::Instant::now() + config.shutdown_timeout;
+    while !(writer.is_finished() && card.is_finished() && web.is_finished())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if writer.is_finished() {
+        let _ = writer.join();
+    }
+    if card.is_finished() {
+        let _ = card.join();
+    }
+    if web.is_finished() {
+        let _ = web.join();
+    }
+    if let Some(message) = failure {
+        return Err((1, message));
+    }
     if config.cleanup_on_exit && !out.foreign {
         if let Err(e) = domain::remove_output_domain(&config.output_domain_dir, &config.scan_path) {
             tracing::warn!("{e}");

@@ -22,6 +22,8 @@ pub struct Metrics {
     pub clock_jumps: AtomicU64,
     pub device_losses: AtomicU64,
     pub write_errors: AtomicU64,
+    /// TAI time of the writer's last block, for `/livez` (0 before the first).
+    pub last_block_ns: AtomicU64,
     pub fill_frames: AtomicU64,
     /// Learned drift of the card against the platform clock, parts per billion.
     pub drift_ppb: AtomicI64,
@@ -41,6 +43,17 @@ impl Metrics {
                 self.tai_offset_s.load(Relaxed)
             ),
         )
+    }
+
+    /// Alive while the writer commits blocks: the last one is less than 3 s old. Before
+    /// the first block (start-up) the process counts as alive.
+    pub fn liveness(&self, now_ns: u64) -> (bool, String) {
+        let last = self.last_block_ns.load(Relaxed);
+        if last == 0 || now_ns.saturating_sub(last) < 3_000_000_000 {
+            (true, "ok\n".into())
+        } else {
+            (false, "the writer thread has stopped committing\n".into())
+        }
     }
 
     pub fn render(&self) -> String {
@@ -154,6 +167,15 @@ mod tests {
         assert!(!m.readiness().0);
         m.clock_ok.store(true, Relaxed);
         assert!(m.readiness().0);
+    }
+
+    #[test]
+    fn liveness_needs_a_recent_block() {
+        let m = Metrics::default();
+        assert!(m.liveness(10_000_000_000).0);
+        m.last_block_ns.store(10_000_000_000, Relaxed);
+        assert!(m.liveness(11_000_000_000).0);
+        assert!(!m.liveness(14_000_000_000).0);
     }
 
     #[test]

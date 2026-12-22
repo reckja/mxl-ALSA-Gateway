@@ -38,6 +38,9 @@ pub struct DriftServo {
     integral: f64,
     integral_limit: f64,
     acc: f64,
+    /// Extra distance (frames) allowed before a resync: the card's period makes the
+    /// fill a sawtooth of that size.
+    slack: f64,
 }
 
 impl DriftServo {
@@ -66,6 +69,7 @@ impl DriftServo {
             // the integral term alone may demand at most one sample per block
             integral_limit: 1.0 / ki,
             acc: 0.0,
+            slack: 0.0,
         }
     }
 
@@ -93,10 +97,15 @@ impl DriftServo {
         adjustment
     }
 
+    /// Allow `frames` more distance before `needs_resync` (the card's period).
+    pub fn set_slack(&mut self, frames: usize) {
+        self.slack = frames as f64;
+    }
+
     /// The fill is so far from the target that slipping samples would take too
     /// long: the caller should drop or pad the buffer and call `reset`.
     pub fn needs_resync(&self, fill: usize) -> bool {
-        (fill as f64 - self.target).abs() > RESYNC_BLOCKS * self.block
+        (fill as f64 - self.target).abs() > RESYNC_BLOCKS * self.block + self.slack
     }
 
     /// The drift the integral term has learned, in parts per million. Positive:

@@ -19,7 +19,7 @@ use crate::timing::{index_at, sleep_until_tai, tai_ns, time_of, NANOS};
 /// Where blocks go: one flow per port. `planes` holds one slice of `count` samples
 /// per channel of the port; `head` is the index after the last sample.
 pub trait BlockSink {
-    fn write(&mut self, head: u64, count: usize, planes: &[&[f32]]) -> Result<(), String>;
+    fn write(&mut self, head: u64, count: usize, planes: &[Vec<f32>]) -> Result<(), String>;
 }
 
 /// Why a block is silent.
@@ -55,13 +55,21 @@ pub struct BlockMaker {
 }
 
 impl BlockMaker {
-    pub fn new(fifo: rtrb::Consumer<f32>, channels: usize, commit: usize, target: usize) -> Self {
+    pub fn new(
+        fifo: rtrb::Consumer<f32>,
+        channels: usize,
+        commit: usize,
+        target: usize,
+        period: usize,
+    ) -> Self {
+        let mut servo = DriftServo::new(target, commit);
+        servo.set_slack(period);
         Self {
             fifo,
             channels,
             commit,
             target,
-            servo: DriftServo::new(target, commit),
+            servo,
             primed: false,
             carry: vec![0.0; channels],
             // carry + up to commit + 1 new frames
@@ -77,6 +85,12 @@ impl BlockMaker {
     /// Learned drift in parts per billion.
     pub fn drift_ppb(&self) -> i64 {
         (self.servo.drift_ppm() * 1000.0) as i64
+    }
+
+    /// Forget everything in the FIFO and prime again (after a stall).
+    pub fn reset(&mut self) {
+        self.drop_frames(self.fill_frames());
+        self.primed = false;
     }
 
     fn drop_frames(&mut self, frames: usize) {
@@ -107,6 +121,7 @@ impl BlockMaker {
                 return self.silence(Silence::Priming);
             }
             self.primed = true;
+            self.carry.fill(0.0);
             self.servo.reset();
         }
         if self.servo.needs_resync(fill) {
@@ -171,15 +186,17 @@ pub fn run_writer(
     let mut last_error_log = 0u64;
     while !stop.load(Relaxed) {
         let wake = time_of(head);
-        if wake > tai_ns() + ONE_SECOND {
-            // the clock stepped back: the writer index must not, so wait for it
-            metrics.clock_jumps.fetch_add(1, Relaxed);
-            tracing::warn!("clock stepped back; waiting for it to pass the last block");
-        }
+        let mut stepped_back = false;
         loop {
             let now = tai_ns();
             if now >= wake || stop.load(Relaxed) {
                 break;
+            }
+            if !stepped_back && wake > now + ONE_SECOND + block_ns {
+                // the clock stepped back: the writer index must not, so wait for it
+                stepped_back = true;
+                metrics.clock_jumps.fetch_add(1, Relaxed);
+                tracing::warn!("clock stepped back; waiting for it to pass the last block");
             }
             // short naps, so a stop or a clock step is seen
             sleep_until_tai(wake.min(now + 50_000_000));
@@ -191,6 +208,7 @@ pub fn run_writer(
         if now > wake + ONE_SECOND {
             // far behind (a stall or a forward step): jump ahead, MXL fills the gap
             metrics.clock_jumps.fetch_add(1, Relaxed);
+            maker.reset();
             head = (index_at(now) / commit + 1) * commit;
             continue;
         }
@@ -198,12 +216,12 @@ pub fn run_writer(
             metrics.late_blocks.fetch_add(1, Relaxed);
         }
         maker.make(card_ok.load(Relaxed), metrics);
+        metrics.last_block_ns.store(now, Relaxed);
         for port in &mut ports {
-            let planes: Vec<&[f32]> = maker.out[port.channels.clone()]
-                .iter()
-                .map(|p| p.as_slice())
-                .collect();
-            if let Err(e) = port.sink.write(head, config.commit, &planes) {
+            if let Err(e) = port
+                .sink
+                .write(head, config.commit, &maker.out[port.channels.clone()])
+            {
                 metrics.write_errors.fetch_add(1, Relaxed);
                 // at most one line per second
                 if now > last_error_log + ONE_SECOND {
@@ -233,11 +251,8 @@ pub type Recorded = Vec<(u64, Vec<Vec<f32>>)>;
 pub struct Recorder(pub Arc<std::sync::Mutex<Recorded>>);
 
 impl BlockSink for Recorder {
-    fn write(&mut self, head: u64, _count: usize, planes: &[&[f32]]) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap()
-            .push((head, planes.iter().map(|p| p.to_vec()).collect()));
+    fn write(&mut self, head: u64, _count: usize, planes: &[Vec<f32>]) -> Result<(), String> {
+        self.0.lock().unwrap().push((head, planes.to_vec()));
         Ok(())
     }
 }
@@ -265,7 +280,7 @@ mod tests {
             let target = commit + period;
             Self {
                 prod,
-                maker: BlockMaker::new(cons, channels, commit, target),
+                maker: BlockMaker::new(cons, channels, commit, target, period),
                 metrics: Metrics::default(),
                 phase: 0.0,
                 owed: 0.0,
@@ -344,6 +359,32 @@ mod tests {
     }
 
     #[test]
+    fn a_card_with_a_large_period_needs_no_resyncs() {
+        for period in [480, 1024] {
+            let (prod, cons) = fifo(16384, 2);
+            let target = 48 + period;
+            let mut sim = Sim {
+                prod,
+                maker: BlockMaker::new(cons, 2, 48, target, period),
+                metrics: Metrics::default(),
+                phase: 0.0,
+                owed: 0.0,
+                rate: 1.00005,
+                period,
+                channels: 2,
+            };
+            let mut silent = 0;
+            for i in 0..30_000 {
+                if sim.tick(48) != Made::Audio && i > 2000 {
+                    silent += 1;
+                }
+            }
+            assert_eq!(sim.metrics.resyncs.load(Relaxed), 0, "period {period}");
+            assert_eq!(silent, 0, "period {period}");
+        }
+    }
+
+    #[test]
     fn a_lost_card_gives_silence_and_empties_the_fifo() {
         let mut sim = Sim::new(0.0, 48, 48, 2);
         for _ in 0..200 {
@@ -394,9 +435,8 @@ mod tests {
     fn planes_are_cut_per_port() {
         let rec = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut sink = Recorder(rec.clone());
-        let a = [1.0f32, 2.0];
-        let b = [3.0f32, 4.0];
-        sink.write(96, 2, &[&a, &b]).unwrap();
+        sink.write(96, 2, &[vec![1.0, 2.0], vec![3.0, 4.0]])
+            .unwrap();
         let got = rec.lock().unwrap();
         assert_eq!(got[0].0, 96);
         assert_eq!(got[0].1, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);

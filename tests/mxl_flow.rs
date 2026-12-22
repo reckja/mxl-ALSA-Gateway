@@ -64,8 +64,10 @@ fn read_back(s: &Setup, head: u64, count: usize) -> Vec<Vec<f32>> {
                 .chain(b.iter())
                 .copied()
                 .collect::<Vec<u8>>()
-                .chunks_exact(4)
-                .map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|x| f32::from_le_bytes(*x))
                 .collect()
         })
         .collect()
@@ -78,7 +80,13 @@ fn a_block_written_through_the_sink_reads_back_exactly() {
     let head = (index_at(tai_ns()) / COMMIT as u64 + 2) * COMMIT as u64;
     let a: Vec<f32> = (0..COMMIT).map(|i| i as f32 / 100.0).collect();
     let b: Vec<f32> = (0..COMMIT).map(|i| -(i as f32) / 100.0).collect();
-    mxl_alsa_gateway::engine::BlockSink::write(&mut s.writer, head, COMMIT, &[&a, &b]).unwrap();
+    mxl_alsa_gateway::engine::BlockSink::write(
+        &mut s.writer,
+        head,
+        COMMIT,
+        &[a.clone(), b.clone()],
+    )
+    .unwrap();
     let got = read_back(&s, head, COMMIT);
     assert_eq!(got[0], a);
     assert_eq!(got[1], b);
@@ -92,7 +100,7 @@ fn the_writer_loop_keeps_the_head_moving_with_and_without_a_card() {
     let stop = Arc::new(AtomicBool::new(false));
     let card_ok = Arc::new(AtomicBool::new(true));
     let (mut producer, consumer) = fifo(8192, CHANNELS);
-    let maker = BlockMaker::new(consumer, CHANNELS, COMMIT, COMMIT + 48);
+    let maker = BlockMaker::new(consumer, CHANNELS, COMMIT, COMMIT + 48, 48);
     let ports = vec![Port {
         channels: 0..CHANNELS,
         sink: Box::new(s.writer),

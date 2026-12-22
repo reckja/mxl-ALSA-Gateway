@@ -43,10 +43,36 @@ fn alsa_format(f: SampleFormat) -> Format {
     }
 }
 
+/// Why a card could not be opened: `Missing` (absent or busy) is retried, `Config`
+/// (rate, format or channel count not supported) is a configuration error.
+#[derive(Debug)]
+pub enum OpenError {
+    Missing(String),
+    Config(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::Missing(m) | OpenError::Config(m) => f.write_str(m),
+        }
+    }
+}
+
+const EBUSY: i32 = 16;
+
+fn classify(message: String, e: &alsa::Error) -> OpenError {
+    if e.errno() == EBUSY {
+        OpenError::Missing(message)
+    } else {
+        OpenError::Config(message)
+    }
+}
+
 impl Card {
-    pub fn open(config: &CardConfig) -> Result<Self, String> {
+    pub fn open(config: &CardConfig) -> Result<Self, OpenError> {
         let pcm = PCM::new(&config.device, Direction::Capture, false)
-            .map_err(|e| format!("open {}: {e}", config.device))?;
+            .map_err(|e| OpenError::Missing(format!("open {}: {e}", config.device)))?;
         let formats: Vec<SampleFormat> = match config.format {
             Some(f) => vec![f],
             None => AUTO_ORDER.to_vec(),
@@ -54,48 +80,60 @@ impl Card {
         let mut chosen = None;
         let period;
         {
-            let hwp = HwParams::any(&pcm).map_err(|e| format!("hw params: {e}"))?;
+            let hwp = HwParams::any(&pcm).map_err(|e| classify(format!("hw params: {e}"), &e))?;
             hwp.set_access(Access::RWInterleaved)
-                .map_err(|e| format!("interleaved access: {e}"))?;
+                .map_err(|e| classify(format!("interleaved access: {e}"), &e))?;
             hwp.set_channels(config.channels)
-                .map_err(|e| format!("{} channels: {e}", config.channels))?;
+                .map_err(|e| classify(format!("{} channels: {e}", config.channels), &e))?;
             hwp.set_rate(48_000, ValueOr::Nearest)
-                .map_err(|e| format!("48 kHz: {e}"))?;
+                .map_err(|e| classify(format!("48 kHz: {e}"), &e))?;
             for f in formats {
                 if hwp.set_format(alsa_format(f)).is_ok() {
                     chosen = Some(f);
                     break;
                 }
             }
-            let format = chosen.ok_or("the card supports none of S32_LE, S24_3LE, S16_LE")?;
+            let format = chosen.ok_or_else(|| {
+                OpenError::Config(match config.format {
+                    Some(f) => format!("the card does not support {}", f.name()),
+                    None => "the card supports none of S32_LE, S24_3LE, S16_LE".into(),
+                })
+            })?;
             hwp.set_period_size_near(i64::from(config.period_frames), ValueOr::Nearest)
-                .map_err(|e| format!("period size: {e}"))?;
+                .map_err(|e| classify(format!("period size: {e}"), &e))?;
             hwp.set_periods(config.periods, ValueOr::Nearest)
-                .map_err(|e| format!("periods: {e}"))?;
+                .map_err(|e| classify(format!("periods: {e}"), &e))?;
             pcm.hw_params(&hwp)
-                .map_err(|e| format!("apply hw params: {e}"))?;
+                .map_err(|e| classify(format!("apply hw params: {e}"), &e))?;
             period = hwp
                 .get_period_size()
-                .map_err(|e| format!("read period size: {e}"))? as usize;
-            let rate = hwp.get_rate().map_err(|e| format!("read rate: {e}"))?;
+                .map_err(|e| classify(format!("read period size: {e}"), &e))?
+                as usize;
+            let rate = hwp
+                .get_rate()
+                .map_err(|e| classify(format!("read rate: {e}"), &e))?;
             if rate != 48_000 {
-                return Err(format!("the card runs at {rate} Hz, not 48000"));
+                return Err(OpenError::Config(format!(
+                    "the card runs at {rate} Hz, not 48000"
+                )));
             }
             chosen = Some(format);
         }
         {
             let swp = pcm
                 .sw_params_current()
-                .map_err(|e| format!("sw params: {e}"))?;
+                .map_err(|e| classify(format!("sw params: {e}"), &e))?;
             swp.set_avail_min(period as i64)
-                .map_err(|e| format!("avail min: {e}"))?;
+                .map_err(|e| classify(format!("avail min: {e}"), &e))?;
             swp.set_start_threshold(1)
-                .map_err(|e| format!("start threshold: {e}"))?;
+                .map_err(|e| classify(format!("start threshold: {e}"), &e))?;
             pcm.sw_params(&swp)
-                .map_err(|e| format!("apply sw params: {e}"))?;
+                .map_err(|e| classify(format!("apply sw params: {e}"), &e))?;
         }
-        pcm.prepare().map_err(|e| format!("prepare: {e}"))?;
-        pcm.start().map_err(|e| format!("start: {e}"))?;
+        pcm.prepare()
+            .map_err(|e| classify(format!("prepare: {e}"), &e))?;
+        pcm.start()
+            .map_err(|e| classify(format!("start: {e}"), &e))?;
         Ok(Self {
             pcm,
             format: chosen.unwrap_or(SampleFormat::S32Le),
@@ -167,9 +205,17 @@ fn read_loop(card: &Card, fifo: &mut rtrb::Producer<f32>, metrics: &Metrics, sto
     let bytes = card.format.bytes();
     let mut raw = vec![0u8; card.period * card.channels * bytes];
     let mut samples = vec![0.0f32; card.period * card.channels];
+    let mut xruns_in_a_row = 0u32;
     while !stop.load(Relaxed) {
+        // wake up at least every 100 ms, so a stop request is seen
+        if !matches!(card.pcm.wait(Some(100)), Ok(true))
+            && card.pcm.state() == alsa::pcm::State::Running
+        {
+            continue;
+        }
         match io.readi(&mut raw) {
             Ok(frames) => {
+                xruns_in_a_row = 0;
                 let n = frames * card.channels;
                 let Ok(count) = decode_interleaved(card.format, &raw[..n * bytes], &mut samples)
                 else {
@@ -186,9 +232,22 @@ fn read_loop(card: &Card, fifo: &mut rtrb::Producer<f32>, metrics: &Metrics, sto
             }
             Err(e) => {
                 // an xrun is recoverable; anything else means the card is gone
+                const EINTR: i32 = 4;
+                const EPIPE: i32 = 32;
+                const ESTRPIPE: i32 = 86;
+                let errno = e.errno();
                 if card.pcm.try_recover(e, true).is_ok() {
-                    metrics.xruns.fetch_add(1, Relaxed);
+                    if errno == EPIPE || errno == ESTRPIPE {
+                        metrics.xruns.fetch_add(1, Relaxed);
+                    }
                     let _ = card.pcm.start();
+                    if errno != EINTR {
+                        // back off when the driver keeps failing
+                        xruns_in_a_row += 1;
+                        if xruns_in_a_row > 3 {
+                            nap(5);
+                        }
+                    }
                 } else {
                     return;
                 }
