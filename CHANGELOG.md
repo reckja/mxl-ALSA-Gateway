@@ -5,6 +5,10 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+## [0.1.0-rc.1] - 2026-12-22
+
+First pre-release for hardware tests: capture only, not measured on hardware yet.
+
 ### Added
 - Project skeleton: specification, implementation plan, CI, container image and
   release workflow, deployment examples.
