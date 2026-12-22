@@ -1,0 +1,192 @@
+//! Counters and state shared by the threads, rendered for `/metrics` and `/readyz`.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+
+#[derive(Default)]
+pub struct Metrics {
+    pub card_open: AtomicBool,
+    pub flows_ready: AtomicBool,
+    pub clock_ok: AtomicBool,
+    /// `CLOCK_TAI - CLOCK_REALTIME` in seconds, as measured at start.
+    pub tai_offset_s: AtomicI64,
+    pub blocks_written: AtomicU64,
+    /// Blocks committed as silence because the card delivered too little.
+    pub underruns: AtomicU64,
+    /// Blocks the writer thread started more than one block late.
+    pub late_blocks: AtomicU64,
+    /// Periods lost because the FIFO was full.
+    pub overruns: AtomicU64,
+    /// ALSA xruns (the card's own buffer ran over).
+    pub xruns: AtomicU64,
+    pub resyncs: AtomicU64,
+    pub clock_jumps: AtomicU64,
+    pub device_losses: AtomicU64,
+    pub write_errors: AtomicU64,
+    /// TAI time of the writer's last block, for `/livez` (0 before the first).
+    pub last_block_ns: AtomicU64,
+    pub fill_frames: AtomicU64,
+    /// Learned drift of the card against the platform clock, parts per billion.
+    pub drift_ppb: AtomicI64,
+}
+
+impl Metrics {
+    /// `(ready, text)`. Ready: the card is open, the flows exist and the clock is sane.
+    pub fn readiness(&self) -> (bool, String) {
+        let card = self.card_open.load(Relaxed);
+        let flows = self.flows_ready.load(Relaxed);
+        let clock = self.clock_ok.load(Relaxed);
+        let ready = card && flows && clock;
+        (
+            ready,
+            format!(
+                "{{\"ready\":{ready},\"card_open\":{card},\"flows\":{flows},\"clock_ok\":{clock},\"tai_offset_s\":{}}}\n",
+                self.tai_offset_s.load(Relaxed)
+            ),
+        )
+    }
+
+    /// Alive while the writer commits blocks: the last one is less than 3 s old. Before
+    /// the first block (start-up) the process counts as alive.
+    pub fn liveness(&self, now_ns: u64) -> (bool, String) {
+        let last = self.last_block_ns.load(Relaxed);
+        if last == 0 || now_ns.saturating_sub(last) < 3_000_000_000 {
+            (true, "ok\n".into())
+        } else {
+            (false, "the writer thread has stopped committing\n".into())
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        let mut line = |name: &str, kind: &str, help: &str, value: i64| {
+            out.push_str(&format!(
+                "# HELP mxl_alsa_gateway_{name} {help}\n# TYPE mxl_alsa_gateway_{name} {kind}\nmxl_alsa_gateway_{name} {value}\n"
+            ));
+        };
+        let g = |a: &AtomicU64| a.load(Relaxed) as i64;
+        let b = |a: &AtomicBool| i64::from(a.load(Relaxed));
+        line(
+            "card_open",
+            "gauge",
+            "1 while the sound card is open",
+            b(&self.card_open),
+        );
+        line(
+            "flows_ready",
+            "gauge",
+            "1 when the MXL flows exist",
+            b(&self.flows_ready),
+        );
+        line(
+            "clock_ok",
+            "gauge",
+            "1 when CLOCK_TAI minus CLOCK_REALTIME is 37 s",
+            b(&self.clock_ok),
+        );
+        line(
+            "tai_offset_seconds",
+            "gauge",
+            "CLOCK_TAI minus CLOCK_REALTIME",
+            self.tai_offset_s.load(Relaxed),
+        );
+        line(
+            "blocks_written_total",
+            "counter",
+            "Blocks committed to MXL",
+            g(&self.blocks_written),
+        );
+        line(
+            "underruns_total",
+            "counter",
+            "Blocks committed as silence for lack of card data",
+            g(&self.underruns),
+        );
+        line(
+            "late_blocks_total",
+            "counter",
+            "Blocks started more than one block late",
+            g(&self.late_blocks),
+        );
+        line(
+            "overruns_total",
+            "counter",
+            "Card periods dropped because the FIFO was full",
+            g(&self.overruns),
+        );
+        line("xruns_total", "counter", "ALSA xruns", g(&self.xruns));
+        line(
+            "resyncs_total",
+            "counter",
+            "FIFO resynchronisations",
+            g(&self.resyncs),
+        );
+        line(
+            "clock_jumps_total",
+            "counter",
+            "Clock steps seen by the writer",
+            g(&self.clock_jumps),
+        );
+        line(
+            "device_losses_total",
+            "counter",
+            "Times the card was lost",
+            g(&self.device_losses),
+        );
+        line(
+            "write_errors_total",
+            "counter",
+            "Failed MXL writes",
+            g(&self.write_errors),
+        );
+        line(
+            "fifo_fill_frames",
+            "gauge",
+            "Frames waiting in the FIFO",
+            g(&self.fill_frames),
+        );
+        line(
+            "drift_ppb",
+            "gauge",
+            "Learned card clock drift, parts per billion",
+            self.drift_ppb.load(Relaxed),
+        );
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_needs_card_flows_and_clock() {
+        let m = Metrics::default();
+        assert!(!m.readiness().0);
+        m.card_open.store(true, Relaxed);
+        m.flows_ready.store(true, Relaxed);
+        assert!(!m.readiness().0);
+        m.clock_ok.store(true, Relaxed);
+        assert!(m.readiness().0);
+    }
+
+    #[test]
+    fn liveness_needs_a_recent_block() {
+        let m = Metrics::default();
+        assert!(m.liveness(10_000_000_000).0);
+        m.last_block_ns.store(10_000_000_000, Relaxed);
+        assert!(m.liveness(11_000_000_000).0);
+        assert!(!m.liveness(14_000_000_000).0);
+    }
+
+    #[test]
+    fn the_metrics_carry_the_prefix() {
+        let m = Metrics::default();
+        m.xruns.store(3, Relaxed);
+        let text = m.render();
+        assert!(text.contains("mxl_alsa_gateway_xruns_total 3"));
+        assert!(text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .all(|l| l.starts_with("mxl_alsa_gateway_")));
+    }
+}

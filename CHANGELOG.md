@@ -12,4 +12,7 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 - Sample format conversion between ALSA interleaved integers and MXL planar `f32`.
 - Drift servo and block stretching for the clock difference between card and platform.
 - Port layout from `CHANNEL_GROUPS`.
+- Capture path (M1): ALSA card thread, lock-free FIFO, writer thread on the TAI grid with
+  drift servo, one MXL flow per `CHANNEL_GROUPS` entry, own output domain, `/livez`,
+  `/readyz`, `/metrics`, clean shutdown. Not yet measured on hardware.
 - Cross-checks between settings; servo anti-windup and resync request.

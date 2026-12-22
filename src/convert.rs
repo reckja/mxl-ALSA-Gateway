@@ -72,6 +72,45 @@ const S16_SCALE: f32 = 32_768.0;
 const S24_SCALE: f32 = 8_388_608.0;
 const S32_SCALE: f64 = 2_147_483_648.0;
 
+/// Convert interleaved integer samples to interleaved `f32` (same order, one
+/// value per sample). Returns the number of samples written. `dst` must hold at
+/// least `src.len() / format.bytes()` values.
+pub fn decode_interleaved(
+    format: SampleFormat,
+    src: &[u8],
+    dst: &mut [f32],
+) -> Result<usize, ConvertError> {
+    let sample = format.bytes();
+    if !src.len().is_multiple_of(sample) {
+        return Err(ConvertError::PartialFrame);
+    }
+    let n = src.len() / sample;
+    if dst.len() < n {
+        return Err(ConvertError::ShortBuffer);
+    }
+    let bytes = src.chunks_exact(sample);
+    match format {
+        SampleFormat::S16Le => {
+            for (o, b) in dst.iter_mut().zip(bytes) {
+                *o = f32::from(i16::from_le_bytes([b[0], b[1]])) / S16_SCALE;
+            }
+        }
+        SampleFormat::S24_3Le => {
+            for (o, b) in dst.iter_mut().zip(bytes) {
+                let v = (i32::from(b[2] as i8) << 16) | (i32::from(b[1]) << 8) | i32::from(b[0]);
+                *o = v as f32 / S24_SCALE;
+            }
+        }
+        SampleFormat::S32Le => {
+            for (o, b) in dst.iter_mut().zip(bytes) {
+                let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                *o = (f64::from(v) / S32_SCALE) as f32;
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// Split interleaved `src` into one buffer per channel and convert to `f32`.
 /// Returns the number of frames. `dst` needs one slice per channel, each at
 /// least as long as the number of frames.
@@ -269,6 +308,26 @@ mod tests {
             .map(|c| i16::from_le_bytes(*c))
             .collect();
         assert_eq!(s, vec![32767, 16384, -32768, -16384, 0, 0]);
+    }
+
+    #[test]
+    fn decode_interleaved_matches_deinterleave() {
+        for format in [
+            SampleFormat::S16Le,
+            SampleFormat::S24_3Le,
+            SampleFormat::S32Le,
+        ] {
+            let bytes: Vec<u8> = (0..(format.bytes() * 2 * 5) as u32)
+                .map(|i| (i * 37 % 251) as u8)
+                .collect();
+            let mut inter = vec![0.0f32; 10];
+            assert_eq!(decode_interleaved(format, &bytes, &mut inter), Ok(10));
+            let (mut l, mut r) = (vec![0.0f32; 5], vec![0.0f32; 5]);
+            deinterleave(format, &bytes, 2, &mut [&mut l[..], &mut r[..]]).unwrap();
+            for i in 0..5 {
+                assert_eq!((inter[2 * i], inter[2 * i + 1]), (l[i], r[i]));
+            }
+        }
     }
 
     #[test]
