@@ -63,6 +63,21 @@ docker run --rm --device /dev/snd --group-add audio \
   ghcr.io/reckja/mxl-alsa-gateway@sha256:<digest>
 ```
 
+## Hardware
+
+The gateway talks to ALSA, so a card must work with the Linux `snd-usb-audio` driver
+(or another ALSA driver) at 48 kHz. It carries the card's hardware inputs and outputs
+one to one; it does not mix. Notes from RME's public pages and forum, **not yet verified
+on hardware by this project**:
+
+| Device | Use with this gateway |
+| --- | --- |
+| Digiface Dante, Digiface Ravenna | USB 3 with a class compliant mode in recent firmware (three alternate settings with different channel counts). Set `ALSA_CHANNELS` to match. Ravenna also speaks AES67 and ST 2110-30, so the ST 2110 gateway may be the simpler route. |
+| ADI-2 Pro FS and ADI-2 DAC | USB, 2 channels. The plain ADI-2 FS page lists no USB. |
+| M-1620 Pro | Audio only over Milan/AVB; USB carries no audio. Not usable here. |
+
+Check a card with `arecord -l` and `arecord -D hw:CARD=Name,DEV=0 --dump-hw-params`.
+
 ## Build
 
 ```sh
