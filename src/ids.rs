@@ -1,15 +1,7 @@
-//! Deterministic ids from `NMOS_SEED`, the same formula as `mxl-nmos` (`ids::derive_id`),
-//! so the gateway's ids follow the platform's scheme. Replaced by the crate in M2.
+//! Deterministic ids from `NMOS_SEED`: the formula of `mxl-nmos`, shared with the
+//! audio player and the mixer.
 
-use uuid::Uuid;
-
-/// `UUIDv5(NAMESPACE_OID, "leeo86.strom.nmos.v1")`, the namespace of the platform.
-pub const NAMESPACE: Uuid = Uuid::from_u128(0x8c76aff5_a8f9_53ce_97d0_766f1074b699);
-
-/// A stable id for `key` under `seed`: `UUIDv5(NAMESPACE, "{seed}/{key}")`.
-pub fn derive_id(seed: &str, key: &str) -> Uuid {
-    Uuid::new_v5(&NAMESPACE, format!("{seed}/{key}").as_bytes())
-}
+pub use mxl_nmos::ids::derive_id;
 
 #[cfg(test)]
 mod tests {

@@ -7,9 +7,10 @@ use mxl_alsa_gateway::capture::{run_card, Card, CardConfig, OpenError};
 use mxl_alsa_gateway::config::{Config, MXL_REVISION};
 use mxl_alsa_gateway::engine::{fifo, run_writer, BlockMaker, Port, WriterConfig};
 use mxl_alsa_gateway::groups::{ports, Direction};
-use mxl_alsa_gateway::ids::derive_id;
 use mxl_alsa_gateway::metrics::Metrics;
 use mxl_alsa_gateway::mxlio::{self, audio_flow_def, domain, writer::WriterInstance};
+use mxl_alsa_gateway::nmos;
+use mxl_alsa_gateway::state;
 use mxl_alsa_gateway::{rt, timing};
 
 const EXIT_CONFIG: u8 = 78;
@@ -140,16 +141,23 @@ fn run() -> Result<u8, (u8, String)> {
     let instance = Arc::new(
         WriterInstance::new(api, &config.output_domain_dir).map_err(|e| (EXIT_UNAVAILABLE, e))?,
     );
-    let device_id = derive_id(&config.nmos_seed, "device");
+    // the NMOS node needs a runtime; the audio threads do not use it
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| (EXIT_UNAVAILABLE, format!("runtime: {e}")))?;
+    let _enter = runtime.enter();
+    let node = nmos::create_node(&config).map_err(|e| (EXIT_CONFIG, e))?;
+    let port_defs = ports(config.direction, &config.groups);
     let mut port_list = Vec::new();
-    for port in ports(config.direction, &config.groups) {
-        let key = format!("output/{}", port.label);
-        let flow = derive_id(&config.nmos_seed, &format!("{key}/mxl-flow"));
-        let source = derive_id(&config.nmos_seed, &format!("{key}/mxl-source"));
+    for port in &port_defs {
+        let ids = nmos::output_ids(&node, &config.nmos_seed, port);
+        let flow = ids.mxl_flow;
         let def = audio_flow_def(
             flow,
-            source,
-            device_id,
+            ids.source,
+            ids.device,
             &format!("{} {}", config.nmos_label, port.label),
             port.channels as usize,
         );
@@ -181,6 +189,28 @@ fn run() -> Result<u8, (u8, String)> {
         port_list.push(Port {
             channels: port.first_channel as usize..(port.first_channel + port.channels) as usize,
             sink: Box::new(writer),
+        });
+    }
+    for port in &port_defs {
+        let ids = nmos::output_ids(&node, &config.nmos_seed, port);
+        nmos::insert_output(&node, &config, port, &ids).map_err(|e| (EXIT_CONFIG, e))?;
+    }
+    runtime.block_on(node.restore(state::load_connections(&config.state_dir)));
+    let nmos_addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.nmos_port));
+    let nmos_server = runtime
+        .block_on(node.bind(nmos_addr))
+        .map_err(|e| (EXIT_UNAVAILABLE, format!("NMOS_PORT: {e}")))?;
+    node.start_registration();
+    runtime.spawn(nmos_server.run());
+    {
+        // /readyz: registered with the registry, when one is required
+        let (node, metrics) = (node.clone(), metrics.clone());
+        runtime.spawn(async move {
+            loop {
+                let ok = !node.registration_required() || node.is_registered();
+                metrics.nmos_ok.store(ok, Relaxed);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
         });
     }
     metrics.flows_ready.store(true, Relaxed);
@@ -224,7 +254,8 @@ fn run() -> Result<u8, (u8, String)> {
     }
     tracing::info!("stopping");
     stop.store(true, Relaxed);
-    // wait for the threads, but not longer than SHUTDOWN_TIMEOUT_S
+    // leave the registry first, then wait for the threads (at most SHUTDOWN_TIMEOUT_S)
+    runtime.block_on(node.shutdown(config.shutdown_timeout));
     let deadline = std::time::Instant::now() + config.shutdown_timeout;
     while !(writer.is_finished() && card.is_finished() && web.is_finished())
         && std::time::Instant::now() < deadline

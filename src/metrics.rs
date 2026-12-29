@@ -7,6 +7,8 @@ pub struct Metrics {
     pub card_open: AtomicBool,
     pub flows_ready: AtomicBool,
     pub clock_ok: AtomicBool,
+    /// The NMOS node is registered, or no registry is required.
+    pub nmos_ok: AtomicBool,
     /// `CLOCK_TAI - CLOCK_REALTIME` in seconds, as measured at start.
     pub tai_offset_s: AtomicI64,
     pub blocks_written: AtomicU64,
@@ -35,11 +37,12 @@ impl Metrics {
         let card = self.card_open.load(Relaxed);
         let flows = self.flows_ready.load(Relaxed);
         let clock = self.clock_ok.load(Relaxed);
-        let ready = card && flows && clock;
+        let nmos = self.nmos_ok.load(Relaxed);
+        let ready = card && flows && clock && nmos;
         (
             ready,
             format!(
-                "{{\"ready\":{ready},\"card_open\":{card},\"flows\":{flows},\"clock_ok\":{clock},\"tai_offset_s\":{}}}\n",
+                "{{\"ready\":{ready},\"card_open\":{card},\"flows\":{flows},\"clock_ok\":{clock},\"nmos\":{nmos},\"tai_offset_s\":{}}}\n",
                 self.tai_offset_s.load(Relaxed)
             ),
         )
@@ -76,6 +79,12 @@ impl Metrics {
             "gauge",
             "1 when the MXL flows exist",
             b(&self.flows_ready),
+        );
+        line(
+            "nmos_registered",
+            "gauge",
+            "1 when the NMOS node is registered or no registry is needed",
+            b(&self.nmos_ok),
         );
         line(
             "clock_ok",
@@ -166,6 +175,8 @@ mod tests {
         m.flows_ready.store(true, Relaxed);
         assert!(!m.readiness().0);
         m.clock_ok.store(true, Relaxed);
+        assert!(!m.readiness().0);
+        m.nmos_ok.store(true, Relaxed);
         assert!(m.readiness().0);
     }
 

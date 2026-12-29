@@ -14,7 +14,7 @@ this build only validates its settings and exits, so a restart policy will loop 
   servo that follows the card's clock without continuous resampling.
 - **Open source:** MIT licence. Written in Rust.
 
-Status: early development (0.x). **Capture** (card to MXL flows) and the probes
+Status: early development (0.x). **Capture** (card to MXL flows) the NMOS senders and the probes
 (`/livez`, `/readyz`, `/metrics`) are implemented and tested with a simulated card
 and in CI against libmxl, but **not yet measured on hardware**. Playback, NMOS and
 the card controls follow, see
