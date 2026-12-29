@@ -5,21 +5,18 @@ Gateway between local ALSA audio interfaces (USB or PCIe) and audio flows of the
 counterpart of the ST 2110 and SRT gateways: one container serves one sound card
 in one direction.
 
-Status: early development, the audio path is **planned** (see `IMPLEMENTATION_PLAN.md`);
-this build only validates its settings and exits, so a restart policy will loop until M1.
-
 - **Capture:** records from the card and writes MXL audio flows (NMOS senders).
-- **Playback (planned):** reads MXL audio flows and plays them on the card (NMOS receivers).
+- **Playback:** reads MXL audio flows and plays them on the card (NMOS receivers).
 - **Low latency (goal, not yet measured):** 1 ms commit blocks, `hw:` access, real-time threads, and a drift
   servo that follows the card's clock without continuous resampling.
 - **Open source:** MIT licence. Written in Rust.
 
-Status: early development (0.x). **Capture** (card to MXL flows) the NMOS senders and the probes
-(`/livez`, `/readyz`, `/metrics`) are implemented and tested with a simulated card
-and in CI against libmxl, but **not yet measured on hardware**. Playback, NMOS and
-the card controls follow, see
-[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md). Settings and labels may still
-change before 1.0.0.
+Status: early development (0.x). **Capture** (card to MXL flows, NMOS senders), **playback**
+(MXL flows to the card, NMOS receivers) and the probes (`/livez`, `/readyz`, `/metrics`) are
+implemented and tested with a simulated card and, in CI, against libmxl, but **not yet
+measured on hardware**. The card controls (gain, phantom power) follow, see
+[`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md). Settings and labels may still change before
+1.0.0.
 
 The normative description is [`SPECIFICATION.md`](SPECIFICATION.md).
 
@@ -51,6 +48,7 @@ important ones:
 | `CHANNEL_GROUPS` | channels per MXL flow, for example `2,2,2,2` |
 | `COMMIT_SAMPLES` | samples per MXL commit (default 48 = 1 ms) |
 | `ALSA_PERIOD_FRAMES` | ALSA period size (default 48) |
+| `PLAYBACK_DELAY_SAMPLES` | playback: how far behind the clock the flows are read (default 3 x commit) |
 | `GATEWAY_RT_PRIORITY` | real-time priority 1 to 49 (default off) |
 
 Example:

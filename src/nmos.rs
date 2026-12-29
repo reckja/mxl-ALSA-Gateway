@@ -4,18 +4,25 @@
 //! `auto` resolves to; the IS-04 Source and Device ids are the node's own and are
 //! written into the MXL flow definition so the mixer can group the flows.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::Sender as ChannelSender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mxl_nmos::{
-    add_group_hint, media_types, Channel, Device, Flow, MxlDomain, Node, NodeImplementation,
-    Rational, ResourceType, Sender, Source,
+    add_group_hint, media_types, Activation, Cause, Channel, Device, Flow, Format, MxlDomain, Node,
+    NodeImplementation, Rational, Receiver, Rejected, ResourceType, Role, Sender, Source,
 };
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::groups::Port;
 use crate::ids::derive_id;
-use crate::mxlio::domain;
+use crate::mxlio::reader::MxlSource;
+use crate::mxlio::{domain, Api};
+use crate::player::Connection;
 use crate::state;
 
 /// The key of the node's one Device.
@@ -39,12 +46,132 @@ pub fn mxl_flow_id(seed: &str, label: &str) -> Uuid {
     derive_id(seed, &format!("output/{label}/mxl-flow"))
 }
 
-/// Create the node with the domain list and the saving of the connections.
-pub fn create_node(config: &Config) -> Result<Node, String> {
+/// One playback receiver as the activation handler sees it.
+pub struct HubPort {
+    pub control: Mutex<ChannelSender<Connection>>,
+    pub channels: usize,
+    generation: AtomicU64,
+}
+
+impl HubPort {
+    pub fn new(control: ChannelSender<Connection>, channels: usize) -> Self {
+        Self {
+            control: Mutex::new(control),
+            channels,
+            generation: AtomicU64::new(0),
+        }
+    }
+}
+
+/// What the IS-05 activations of the receivers act on: the playback thread's
+/// control channels and what is needed to open a flow.
+pub struct Hub {
+    pub api: Api,
+    pub stop: Arc<AtomicBool>,
+    /// How long one read of a flow may wait.
+    pub read_timeout: Duration,
+    /// Receiver key to port.
+    pub ports: HashMap<String, Arc<HubPort>>,
+    /// Where the domains are looked up when only their id is known (after a restore).
+    pub scan_path: PathBuf,
+    pub own: PathBuf,
+}
+
+const RETRY: Duration = Duration::from_millis(500);
+
+impl Hub {
+    /// Apply an activation of a receiver. Never waits for the flow: a flow that does
+    /// not exist yet (or a domain that is not there yet, after a restore) is opened by
+    /// a short-lived thread as soon as it appears.
+    pub fn activate(self: &Arc<Self>, activation: &Activation) -> Result<(), Rejected> {
+        let Some(port) = self.ports.get(&activation.key).cloned() else {
+            return Err(Rejected(format!("unknown receiver {}", activation.key)));
+        };
+        // validate first: a refused activation changes nothing
+        let target = if activation.master_enable {
+            let Some(flow) = activation.mxl_flow_id else {
+                return Err(Rejected("the connection names no flow".into()));
+            };
+            if activation.domain_path.is_none()
+                && !(activation.cause == Cause::Restore && activation.mxl_domain_id.is_some())
+            {
+                return Err(Rejected("the connection names no known domain".into()));
+            }
+            Some((
+                flow,
+                activation.domain_path.clone(),
+                activation.mxl_domain_id,
+            ))
+        } else {
+            None
+        };
+        // every activation ends the connect attempts of the one before; the generation
+        // changes under the lock, so a stale attempt can never send after it
+        let generation = {
+            let Ok(tx) = port.control.lock() else {
+                return Err(Rejected("receiver is shutting down".into()));
+            };
+            let generation = port.generation.fetch_add(1, Relaxed) + 1;
+            let _ = tx.send(None);
+            generation
+        };
+        let Some((flow, path, domain_id)) = target else {
+            return Ok(());
+        };
+        let hub = self.clone();
+        let key = activation.key.clone();
+        std::thread::spawn(move || {
+            let mut logged = false;
+            while !hub.stop.load(Relaxed) && port.generation.load(Relaxed) == generation {
+                let path = path.clone().or_else(|| {
+                    let id = domain_id?;
+                    domain::scan(&hub.scan_path, &hub.own)
+                        .into_iter()
+                        .find(|d| d.id == id)
+                        .map(|d| d.path)
+                });
+                let opened = match path {
+                    Some(path) => MxlSource::open(
+                        hub.api.clone(),
+                        &path,
+                        flow,
+                        port.channels,
+                        hub.read_timeout,
+                    ),
+                    None => Err("domain not found yet".to_string()),
+                };
+                match opened {
+                    Ok(source) => {
+                        if let Ok(tx) = port.control.lock() {
+                            if port.generation.load(Relaxed) == generation {
+                                tracing::info!("receiver {key}: connected to flow {flow}");
+                                let _ = tx.send(Some(Box::new(source)));
+                            }
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        if !logged {
+                            tracing::warn!("receiver {key}: waiting for the flow: {e}");
+                            logged = true;
+                        }
+                        std::thread::sleep(RETRY);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Create the node with the domain list and the saving of the connections. A
+/// playback instance passes its `hub`; the activations of its receivers go there.
+pub fn create_node(config: &Config, hub: Option<Arc<Hub>>) -> Result<Node, String> {
     let scan = config.scan_path.clone();
     let own: PathBuf = config.output_domain_dir.clone();
     let state_dir = config.state_dir.clone();
-    let implementation = NodeImplementation::new(|activation| {
+    let implementation = NodeImplementation::new(move |activation| {
+        let hub = hub.clone();
         Box::pin(async move {
             tracing::info!(
                 resource = %activation.key,
@@ -52,7 +179,10 @@ pub fn create_node(config: &Config) -> Result<Node, String> {
                 cause = ?activation.cause,
                 "IS-05 activation"
             );
-            Ok(())
+            match (&hub, activation.role) {
+                (Some(hub), Role::Receiver) => hub.activate(&activation),
+                _ => Ok(()),
+            }
         })
     })
     .domains(move || {
@@ -121,6 +251,21 @@ pub fn insert_output(
     Ok(())
 }
 
+/// Insert the Receiver of a playback port.
+pub fn insert_input(node: &Node, config: &Config, port: &Port) -> Result<(), String> {
+    let mut receiver = Receiver::mxl(
+        port_key(&port.label),
+        DEVICE_KEY,
+        Format::Audio,
+        vec![media_types::AUDIO_FLOAT32.to_string()],
+    );
+    receiver.label = port.label.clone();
+    receiver.description = format!("{} channel(s) to {}", port.channels, config.alsa_device);
+    add_group_hint(&mut receiver.tags, &config.nmos_label, &port.label);
+    node.insert_receiver(receiver)
+        .map_err(|e| format!("NMOS {}: {e}", port.label))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn the_node_announces_one_sender_per_port() {
         let config = config();
-        let node = create_node(&config).unwrap();
+        let node = create_node(&config, None).unwrap();
         let ports = crate::groups::ports(config.direction, &config.groups);
         assert_eq!(ports.len(), 2);
         for port in &ports {
@@ -155,6 +300,26 @@ mod tests {
         assert_eq!(senders.len(), 2);
         let text = serde_json::to_string(&resources).unwrap();
         assert!(text.contains("Capture 2"));
+    }
+
+    #[tokio::test]
+    async fn a_playback_node_announces_one_receiver_per_port() {
+        let env = |name: &str| match name {
+            "ALSA_DEVICE" => Some("hw:CARD=Example,DEV=0".to_string()),
+            "ALSA_DIRECTION" => Some("playback".to_string()),
+            "ALSA_CHANNELS" => Some("4".to_string()),
+            "CHANNEL_GROUPS" => Some("2,2".to_string()),
+            "NMOS_HOST_ADDRESS" => Some("192.0.2.10".to_string()),
+            _ => None,
+        };
+        let config = Config::from_lookup(env).unwrap();
+        let node = create_node(&config, None).unwrap();
+        for port in &crate::groups::ports(config.direction, &config.groups) {
+            insert_input(&node, &config, port).unwrap();
+        }
+        let text = serde_json::to_string(&node.resources()).unwrap();
+        assert!(text.contains("Playback 1") && text.contains("Playback 2"));
+        assert!(text.contains("urn:x-nmos:transport:mxl"));
     }
 
     #[test]

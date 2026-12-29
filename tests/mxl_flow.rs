@@ -142,3 +142,69 @@ fn the_writer_loop_keeps_the_head_moving_with_and_without_a_card() {
     runner.join().unwrap();
     feeder.join().unwrap();
 }
+
+#[test]
+#[ignore = "needs libmxl"]
+fn the_reader_source_reads_what_the_sink_wrote() {
+    use mxl_alsa_gateway::engine::BlockSink;
+    use mxl_alsa_gateway::mxlio::reader::MxlSource;
+    use mxl_alsa_gateway::player::{Source, SourceError};
+
+    let mut s = setup();
+    let head = (index_at(tai_ns()) / COMMIT as u64 + 2) * COMMIT as u64;
+    let block = |first: u64| -> Vec<Vec<f32>> {
+        (0..CHANNELS)
+            .map(|c| {
+                (0..COMMIT)
+                    .map(|i| (first + i as u64) as f32 + c as f32 * 0.5)
+                    .collect()
+            })
+            .collect()
+    };
+    BlockSink::write(&mut s.writer, head, COMMIT, &block(head - COMMIT as u64)).unwrap();
+    BlockSink::write(&mut s.writer, head + COMMIT as u64, COMMIT, &block(head)).unwrap();
+
+    // the right channel count opens, a wrong one is refused
+    assert!(MxlSource::open(
+        s.api.clone(),
+        &s.domain,
+        s.flow,
+        CHANNELS + 1,
+        Duration::from_millis(50)
+    )
+    .is_err());
+    let mut source = MxlSource::open(
+        s.api.clone(),
+        &s.domain,
+        s.flow,
+        CHANNELS,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    // [head - COMMIT, head] : one block plus the lookahead sample
+    let mut planes = vec![vec![0.0f32; COMMIT + 1]; CHANNELS];
+    source.read(head + 1, COMMIT + 1, &mut planes).unwrap();
+    for (c, plane) in planes.iter().enumerate() {
+        for (i, v) in plane.iter().enumerate() {
+            assert_eq!(
+                *v,
+                (head - COMMIT as u64 + i as u64) as f32 + c as f32 * 0.5
+            );
+        }
+    }
+    // nothing has been written that far ahead
+    let far = head + 100 * COMMIT as u64;
+    assert_eq!(
+        source.read(far, COMMIT + 1, &mut planes),
+        Err(SourceError::Missed)
+    );
+    // a flow that does not exist cannot be opened
+    assert!(MxlSource::open(
+        s.api.clone(),
+        &s.domain,
+        derive_id("t", "other"),
+        CHANNELS,
+        Duration::from_millis(50)
+    )
+    .is_err());
+}

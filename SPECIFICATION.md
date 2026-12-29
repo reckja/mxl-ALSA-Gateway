@@ -61,6 +61,7 @@ a restart.
 | `COMMIT_SAMPLES` | `48` | Samples per MXL commit, also `maxCommitBatchSizeHint` and `maxSyncBatchSizeHint` (1 to 4800). 48 samples are 1 ms. |
 | `CHANNEL_GROUPS` | all channels in one group | Channel count of each flow, for example `2,2,4`. Each group has 1 to 64 channels; the sum MUST NOT exceed `ALSA_CHANNELS`. More than 64 channels need this setting. |
 | `FIFO_TARGET_SAMPLES` | `COMMIT_SAMPLES + ALSA_PERIOD_FRAMES` | Target fill of the elastic buffer (section 6). |
+| `PLAYBACK_DELAY_SAMPLES` | 3 x `COMMIT_SAMPLES` | Playback only: how far behind the TAI clock the flows are read (`COMMIT_SAMPLES` to 48000). It must cover the commit delay of the sender. |
 | `STATE_DIR` | `/config` | The only directory the gateway writes besides its MXL domain. |
 | `WEB_PORT` | `8210` | Port of `/livez`, `/readyz` and `/metrics`. **Proposal (D2).** |
 | `NMOS_PORT` | `3362` | Port of the NMOS node (the NMOS WebSocket uses `NMOS_PORT + 1`). **Proposal (D2).** |
@@ -127,9 +128,30 @@ wake-up commits directly, MAY be measured later as an optimisation.
 
 ### 5.2 Playback (MXL to card)
 
-Mirror image: the writer-side thread reads the flow at a TAI-based index, stretches
-the block by the correction and writes it to the buffer; the card thread feeds the
-card from the buffer.
+1. Every receiver (NMOS) offers one MXL audio input with the channel count of its
+   group. An IS-05 activation with `master_enable` true and a known `mxl_flow_id`
+   makes the gateway open that flow in the named domain. A flow that does not
+   exist yet is opened as soon as it appears (retry every 500 ms); the activation
+   itself never waits. A flow with another channel count or sample rate is not
+   opened (logged once; the gateway keeps trying). `master_enable` false closes the reader. The connections are saved
+   and restored at start (section 7).
+2. The **player thread** runs on the same TAI grid as the capture writer. In the
+   block that ends at index `h` it reads each connected flow at
+   `[h - D - COMMIT_SAMPLES, h - D]` (`D` is `PLAYBACK_DELAY_SAMPLES`, default
+   3 x `COMMIT_SAMPLES`; one extra sample is read for the interpolation). A read
+   waits at most a quarter of a block.
+3. The block is stretched by the drift servo (at most one sample, section 6;
+   sign: a buffer that is too full gives one sample less) and put into the
+   elastic buffer. A receiver without a flow, or a block that is missing or late,
+   is played as silence (`source_misses`). A flow that disappears is dropped and
+   played as silence until the next activation.
+4. The **card thread** waits until the buffer holds `FIFO_TARGET_SAMPLES`, then
+   hands the card one period at a time. While priming, and after an underrun, it
+   plays silence. When the card is lost the player drops its blocks (the buffer
+   does not fill up) and the card thread reopens the device.
+
+The playback latency is `D` plus the buffer (`FIFO_TARGET_SAMPLES`) plus the ALSA
+buffer (`ALSA_PERIODS` x `ALSA_PERIOD_FRAMES`). It is not yet measured.
 
 ### 5.3 Faults
 

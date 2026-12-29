@@ -42,6 +42,8 @@ pub struct Config {
     pub groups: Vec<u32>,
     /// Elastic buffer target in samples; `None`: commit size plus one period.
     pub fifo_target: Option<u32>,
+    /// Playback: how far behind the TAI clock the gateway reads the flows, in samples.
+    pub playback_delay: u32,
     pub state_dir: PathBuf,
     pub web_port: u16,
     pub nmos_port: u16,
@@ -143,6 +145,12 @@ impl Config {
             None => None,
             Some(_) => Some(number("FIFO_TARGET_SAMPLES", 0, 1, 48_000)? as u32),
         };
+        let playback_delay = number(
+            "PLAYBACK_DELAY_SAMPLES",
+            u64::from(commit_samples) * 3,
+            u64::from(commit_samples),
+            48_000,
+        )? as u32;
         let nmos_label = text("NMOS_LABEL", "ALSA Gateway");
         let nmos_port_value = number("NMOS_PORT", u64::from(DEFAULT_NMOS_PORT), 1, 65_534)? as u16;
         let mut nmos = mxl_nmos::Settings::new(nmos_label.clone(), nmos_port_value);
@@ -179,6 +187,7 @@ impl Config {
             commit_samples,
             groups,
             fifo_target,
+            playback_delay,
             state_dir: PathBuf::from(text("STATE_DIR", "/config")),
             web_port: number("WEB_PORT", u64::from(DEFAULT_WEB_PORT), 1, 65_535)? as u16,
             nmos_port: nmos_port_value,
@@ -206,10 +215,14 @@ impl Config {
     fn check(&self) -> Result<(), String> {
         // The servo reads the buffer after a block of up to COMMIT samples, and
         // the stretch needs one sample of lookahead.
-        let min_target = self.commit_samples + 2;
+        let min_target = (self.commit_samples + 2).max(if self.direction == Direction::Playback {
+            self.period_frames
+        } else {
+            0
+        });
         if self.fifo_target_samples() < min_target {
             return Err(format!(
-                "FIFO_TARGET_SAMPLES: {} is below COMMIT_SAMPLES + 2 ({min_target})",
+                "FIFO_TARGET_SAMPLES: {} is below the minimum {min_target} (COMMIT_SAMPLES + 2; playback also ALSA_PERIOD_FRAMES)",
                 self.fifo_target_samples()
             ));
         }

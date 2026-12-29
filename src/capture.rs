@@ -1,4 +1,5 @@
-//! The card thread: reads periods from an ALSA capture device into the FIFO.
+//! The card threads: capture reads periods from an ALSA device into the FIFO,
+//! playback (`run_playback_card`) writes periods from the FIFO to it.
 //!
 //! The thread never blocks on anything but the card, never allocates after start,
 //! and drops a period (counted) when the FIFO is full. A lost card is reopened
@@ -7,7 +8,9 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use alsa::pcm::{Access, Format, HwParams, PCM};
-use alsa::{Direction, ValueOr};
+use alsa::{Direction as AlsaDirection, ValueOr};
+
+use crate::groups::Direction;
 
 use crate::convert::{decode_interleaved, SampleFormat};
 use crate::engine::nap;
@@ -15,6 +18,7 @@ use crate::metrics::Metrics;
 
 pub struct CardConfig {
     pub device: String,
+    pub direction: Direction,
     pub channels: u32,
     pub format: Option<SampleFormat>,
     pub period_frames: u32,
@@ -71,8 +75,15 @@ fn classify(message: String, e: &alsa::Error) -> OpenError {
 
 impl Card {
     pub fn open(config: &CardConfig) -> Result<Self, OpenError> {
-        let pcm = PCM::new(&config.device, Direction::Capture, false)
-            .map_err(|e| OpenError::Missing(format!("open {}: {e}", config.device)))?;
+        let pcm = PCM::new(
+            &config.device,
+            match config.direction {
+                Direction::Capture => AlsaDirection::Capture,
+                Direction::Playback => AlsaDirection::Playback,
+            },
+            false,
+        )
+        .map_err(|e| OpenError::Missing(format!("open {}: {e}", config.device)))?;
         let formats: Vec<SampleFormat> = match config.format {
             Some(f) => vec![f],
             None => AUTO_ORDER.to_vec(),
@@ -125,15 +136,22 @@ impl Card {
                 .map_err(|e| classify(format!("sw params: {e}"), &e))?;
             swp.set_avail_min(period as i64)
                 .map_err(|e| classify(format!("avail min: {e}"), &e))?;
-            swp.set_start_threshold(1)
+            // capture starts at once; playback starts when the first period is written
+            let threshold = match config.direction {
+                Direction::Capture => 1,
+                Direction::Playback => period as i64,
+            };
+            swp.set_start_threshold(threshold)
                 .map_err(|e| classify(format!("start threshold: {e}"), &e))?;
             pcm.sw_params(&swp)
                 .map_err(|e| classify(format!("apply sw params: {e}"), &e))?;
         }
         pcm.prepare()
             .map_err(|e| classify(format!("prepare: {e}"), &e))?;
-        pcm.start()
-            .map_err(|e| classify(format!("start: {e}"), &e))?;
+        if config.direction == Direction::Capture {
+            pcm.start()
+                .map_err(|e| classify(format!("start: {e}"), &e))?;
+        }
         Ok(Self {
             pcm,
             format: chosen.unwrap_or(SampleFormat::S32Le),
@@ -243,6 +261,142 @@ fn read_loop(card: &Card, fifo: &mut rtrb::Producer<f32>, metrics: &Metrics, sto
                     let _ = card.pcm.start();
                     if errno != EINTR {
                         // back off when the driver keeps failing
+                        xruns_in_a_row += 1;
+                        if xruns_in_a_row > 3 {
+                            nap(5);
+                        }
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Run the playback card until `stop`: wait for the FIFO to reach `target` frames,
+/// then hand the card one period at a time. A period the FIFO cannot fill is played
+/// as silence (counted) and the FIFO primes again.
+pub fn run_playback_card(
+    config: &CardConfig,
+    mut fifo: rtrb::Consumer<f32>,
+    target: usize,
+    metrics: &Metrics,
+    card_ok: &AtomicBool,
+    stop: &AtomicBool,
+    priority: Option<u8>,
+) {
+    if let Some(p) = priority {
+        // SAFETY: pthread_self is always valid.
+        match crate::rt::set_thread_fifo(unsafe { libc::pthread_self() }, p) {
+            Ok(()) => tracing::info!("card thread: SCHED_FIFO {p}"),
+            Err(e) => tracing::warn!("card thread: SCHED_FIFO {p} failed: {e}"),
+        }
+    }
+    let mut logged_open_error = false;
+    while !stop.load(Relaxed) {
+        let card = match Card::open(config) {
+            Ok(card) => card,
+            Err(e) => {
+                if !logged_open_error {
+                    tracing::error!("{e}");
+                    logged_open_error = true;
+                }
+                metrics.card_open.store(false, Relaxed);
+                card_ok.store(false, Relaxed);
+                for _ in 0..20 {
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                    nap(50);
+                }
+                continue;
+            }
+        };
+        logged_open_error = false;
+        tracing::info!(
+            "card open: {} {} ch, {}, period {} frames",
+            config.device,
+            card.channels,
+            card.format.name(),
+            card.period
+        );
+        // whatever is in the FIFO is old
+        let n = fifo.slots();
+        if let Ok(chunk) = fifo.read_chunk(n) {
+            chunk.commit_all();
+        }
+        metrics.card_open.store(true, Relaxed);
+        card_ok.store(true, Relaxed);
+        write_loop(&card, &mut fifo, target, metrics, stop);
+        metrics.card_open.store(false, Relaxed);
+        card_ok.store(false, Relaxed);
+        if !stop.load(Relaxed) {
+            metrics.device_losses.fetch_add(1, Relaxed);
+            tracing::error!("card lost; reopening");
+            nap(500);
+        }
+    }
+}
+
+fn write_loop(
+    card: &Card,
+    fifo: &mut rtrb::Consumer<f32>,
+    target: usize,
+    metrics: &Metrics,
+    stop: &AtomicBool,
+) {
+    let io = card.pcm.io_bytes();
+    let bytes = card.format.bytes();
+    let samples_per_period = card.period * card.channels;
+    let mut raw = vec![0u8; samples_per_period * bytes];
+    let mut period = vec![0.0f32; samples_per_period];
+    let mut primed = false;
+    let mut xruns_in_a_row = 0u32;
+    while !stop.load(Relaxed) {
+        // wake up at least every 100 ms, so a stop request is seen
+        if !matches!(card.pcm.wait(Some(100)), Ok(true))
+            && card.pcm.state() == alsa::pcm::State::Running
+        {
+            continue;
+        }
+        let have = fifo.slots() / card.channels;
+        // Before the first period (and after an underrun) the card plays silence
+        // until the FIFO has reached its target.
+        if !primed && have >= target {
+            primed = true;
+        }
+        if primed && have >= card.period {
+            if let Ok(chunk) = fifo.read_chunk(samples_per_period) {
+                let (a, b) = chunk.as_slices();
+                period[..a.len()].copy_from_slice(a);
+                period[a.len()..].copy_from_slice(b);
+                chunk.commit_all();
+            }
+        } else {
+            if primed {
+                metrics.underruns.fetch_add(1, Relaxed);
+                primed = false;
+            }
+            period.fill(0.0);
+        }
+        if crate::convert::encode_interleaved(card.format, &period, &mut raw).is_err() {
+            continue;
+        }
+        match io.writei(&raw) {
+            Ok(_) => xruns_in_a_row = 0,
+            Err(e) => {
+                const EINTR: i32 = 4;
+                const EPIPE: i32 = 32;
+                const ESTRPIPE: i32 = 86;
+                let errno = e.errno();
+                if card.pcm.try_recover(e, true).is_ok() {
+                    if errno == EPIPE || errno == ESTRPIPE {
+                        metrics.xruns.fetch_add(1, Relaxed);
+                        // the card ran dry: start over from a primed FIFO
+                        primed = false;
+                    }
+                    if errno != EINTR {
                         xruns_in_a_row += 1;
                         if xruns_in_a_row > 3 {
                             nap(5);

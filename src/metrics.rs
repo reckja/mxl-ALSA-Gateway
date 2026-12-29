@@ -24,6 +24,10 @@ pub struct Metrics {
     pub clock_jumps: AtomicU64,
     pub device_losses: AtomicU64,
     pub write_errors: AtomicU64,
+    /// Playback: blocks of a connected receiver that could not be read in time (played as silence).
+    pub source_misses: AtomicU64,
+    /// Playback: receivers with a flow connected.
+    pub sources_connected: AtomicU64,
     /// TAI time of the writer's last block, for `/livez` (0 before the first).
     pub last_block_ns: AtomicU64,
     pub fill_frames: AtomicU64,
@@ -107,7 +111,7 @@ impl Metrics {
         line(
             "underruns_total",
             "counter",
-            "Blocks committed as silence for lack of card data",
+            "Blocks of silence for lack of card data (capture) or a card that ran dry (playback)",
             g(&self.underruns),
         );
         line(
@@ -146,6 +150,18 @@ impl Metrics {
             "counter",
             "Failed MXL writes",
             g(&self.write_errors),
+        );
+        line(
+            "source_misses_total",
+            "counter",
+            "Playback blocks of a connected receiver that were not available in time",
+            g(&self.source_misses),
+        );
+        line(
+            "sources_connected",
+            "gauge",
+            "Playback receivers that are connected to a flow",
+            g(&self.sources_connected),
         );
         line(
             "fifo_fill_frames",

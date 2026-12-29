@@ -1,6 +1,7 @@
-//! MXL I/O: the library, the gateway's own output domain and the flow writer.
+//! MXL I/O: the library, the gateway's own output domain, the flow writer and the flow reader.
 
 pub mod domain;
+pub mod reader;
 pub mod writer;
 
 use std::sync::Arc;

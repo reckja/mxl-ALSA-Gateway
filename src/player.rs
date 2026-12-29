@@ -1,0 +1,529 @@
+//! The playback path between the MXL flows and the card FIFO.
+//!
+//! One thread runs on the same TAI commit grid as the capture writer. In every
+//! block it reads the connected flows (a fixed `delay` behind the clock, so the
+//! senders have committed what is read), stretches the block by at most one sample
+//! to follow the card's clock (see `servo`) and pushes it into a lock-free FIFO of
+//! frame-interleaved `f32`. The card thread (`capture::run_playback_card`) takes
+//! periods out of it. A receiver without a flow, or a block that is not there in
+//! time, is played as silence.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender};
+
+use crate::metrics::Metrics;
+use crate::resample::stretch;
+use crate::servo::DriftServo;
+use crate::timing::{index_at, sleep_until_tai, tai_ns, time_of, NANOS};
+
+/// Why a block could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceError {
+    /// Not there in time (too early or too late); the next block may work.
+    Missed,
+    /// The flow is gone or unusable; the source is dropped.
+    Gone,
+}
+
+/// Where the samples of one receiver come from.
+pub trait Source {
+    /// Fill each plane with `count` samples: the range `[end - count, end)`.
+    fn read(&mut self, end: u64, count: usize, planes: &mut [Vec<f32>]) -> Result<(), SourceError>;
+}
+
+/// A change of the connection of a receiver: a new source, or none.
+pub type Connection = Option<Box<dyn Source + Send>>;
+
+/// One receiver with the device channels it plays on.
+pub struct PlayPort {
+    pub channels: Range<usize>,
+    /// Connection changes from the NMOS side, applied at the next block.
+    pub control: Receiver<Connection>,
+    source: Option<Box<dyn Source + Send>>,
+    /// Where a replaced source goes to be dropped off the audio thread.
+    graveyard: Sender<Box<dyn Source + Send>>,
+    planes: Vec<Vec<f32>>,
+}
+
+impl PlayPort {
+    pub fn new(
+        channels: Range<usize>,
+        control: Receiver<Connection>,
+        commit: usize,
+        graveyard: Sender<Box<dyn Source + Send>>,
+    ) -> Self {
+        let planes = vec![vec![0.0; commit + 1]; channels.len()];
+        Self {
+            channels,
+            control,
+            source: None,
+            graveyard,
+            planes,
+        }
+    }
+
+    /// Whether a flow is connected.
+    pub fn connected(&self) -> bool {
+        self.source.is_some()
+    }
+}
+
+/// Pushes blocks into the FIFO. Free of threads and clocks, so it is tested with a
+/// simulated card.
+pub struct BlockPlayer {
+    fifo: rtrb::Producer<f32>,
+    capacity_frames: usize,
+    channels: usize,
+    commit: usize,
+    target: usize,
+    servo: DriftServo,
+    /// The input block: one plane per device channel, `commit + 1` samples (the
+    /// last one is the first sample of the next block, for the interpolation).
+    pub input: Vec<Vec<f32>>,
+    out: Vec<f32>,
+    interleaved: Vec<f32>,
+}
+
+/// What `push` did with the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pushed {
+    Frames(usize),
+    /// The card is not playing: the block was dropped.
+    NoCard,
+    /// The FIFO was far too full or full: the block was dropped.
+    Dropped,
+}
+
+impl BlockPlayer {
+    pub fn new(
+        fifo: rtrb::Producer<f32>,
+        capacity_frames: usize,
+        channels: usize,
+        commit: usize,
+        target: usize,
+        period: usize,
+    ) -> Self {
+        let mut servo = DriftServo::new(target, commit);
+        servo.set_slack(period);
+        Self {
+            fifo,
+            capacity_frames,
+            channels,
+            commit,
+            target,
+            servo,
+            input: vec![vec![0.0; commit + 1]; channels],
+            out: vec![0.0; commit + 1],
+            interleaved: vec![0.0; (commit + 1) * channels],
+        }
+    }
+
+    pub fn fill_frames(&self) -> usize {
+        self.capacity_frames
+            .saturating_sub(self.fifo.slots() / self.channels)
+    }
+
+    /// Learned drift in parts per billion (sign: positive when the card is slower).
+    pub fn drift_ppb(&self) -> i64 {
+        (self.servo.drift_ppm() * 1000.0) as i64
+    }
+
+    /// Push the block in `input`.
+    pub fn push(&mut self, card_ok: bool, metrics: &Metrics) -> Pushed {
+        let fill = self.fill_frames();
+        metrics.fill_frames.store(fill as u64, Relaxed);
+        if !card_ok {
+            self.servo.reset();
+            return Pushed::NoCard;
+        }
+        if self.servo.needs_resync(fill) {
+            metrics.resyncs.fetch_add(1, Relaxed);
+            self.servo.reset();
+            if fill > self.target {
+                // the card is not taking: let it catch up
+                return Pushed::Dropped;
+            }
+        }
+        // positive: the buffer is too full, so produce one frame less
+        let adj = self.servo.update(fill);
+        let out_len = (self.commit as i64 - i64::from(adj)).max(1) as usize;
+        for c in 0..self.channels {
+            // cannot fail: input has commit + 1 samples and out has at least out_len
+            let _ = stretch(
+                &self.input[c][..=self.commit],
+                self.commit,
+                &mut self.out[..out_len],
+            );
+            for (i, v) in self.out[..out_len].iter().enumerate() {
+                self.interleaved[i * self.channels + c] = *v;
+            }
+        }
+        let n = out_len * self.channels;
+        match self.fifo.write_chunk_uninit(n) {
+            Ok(chunk) => {
+                chunk.fill_from_iter(self.interleaved[..n].iter().copied());
+            }
+            Err(_) => {
+                metrics.overruns.fetch_add(1, Relaxed);
+                return Pushed::Dropped;
+            }
+        }
+        metrics.drift_ppb.store(self.drift_ppb(), Relaxed);
+        Pushed::Frames(out_len)
+    }
+}
+
+pub struct PlayerConfig {
+    pub commit: usize,
+    /// How far behind the clock the flows are read, in samples.
+    pub delay: usize,
+}
+
+const ONE_SECOND: u64 = NANOS;
+
+/// Read all ports for the block that ends (exclusive) at `head` into `player.input`.
+pub fn read_ports(
+    ports: &mut [PlayPort],
+    player: &mut BlockPlayer,
+    head: u64,
+    config: &PlayerConfig,
+    metrics: &Metrics,
+) {
+    let count = config.commit + 1;
+    // the block [head - delay - commit, head - delay), plus one sample of lookahead
+    let end = head - config.delay as u64 + 1;
+    for port in ports.iter_mut() {
+        while let Ok(connection) = port.control.try_recv() {
+            if let Some(old) = std::mem::replace(&mut port.source, connection) {
+                let _ = port.graveyard.send(old);
+            }
+        }
+        let mut ok = false;
+        if let Some(source) = port.source.as_mut() {
+            match source.read(end, count, &mut port.planes) {
+                Ok(()) => ok = true,
+                Err(SourceError::Missed) => {
+                    metrics.source_misses.fetch_add(1, Relaxed);
+                }
+                Err(SourceError::Gone) => {
+                    metrics.source_misses.fetch_add(1, Relaxed);
+                    // no logging here; `source_misses` counts it
+                    if let Some(old) = port.source.take() {
+                        let _ = port.graveyard.send(old);
+                    }
+                }
+            }
+        }
+        for (i, channel) in port.channels.clone().enumerate() {
+            if ok {
+                player.input[channel].copy_from_slice(&port.planes[i]);
+            } else {
+                player.input[channel].fill(0.0);
+            }
+        }
+    }
+    let connected = ports.iter().filter(|p| p.connected()).count();
+    metrics.sources_connected.store(connected as u64, Relaxed);
+}
+
+/// The playback loop. Returns when `stop` is set.
+pub fn run_player(
+    config: &PlayerConfig,
+    mut player: BlockPlayer,
+    mut ports: Vec<PlayPort>,
+    metrics: &Metrics,
+    card_ok: &AtomicBool,
+    stop: &AtomicBool,
+) {
+    let commit = config.commit as u64;
+    let block_ns = commit * NANOS / 48_000;
+    let mut head = (index_at(tai_ns()) / commit + 1) * commit;
+    while !stop.load(Relaxed) {
+        let wake = time_of(head);
+        let mut stepped_back = false;
+        loop {
+            let now = tai_ns();
+            if now >= wake || stop.load(Relaxed) {
+                break;
+            }
+            if !stepped_back && wake > now + ONE_SECOND + block_ns {
+                stepped_back = true;
+                metrics.clock_jumps.fetch_add(1, Relaxed);
+                tracing::warn!("clock stepped back; waiting for it to pass the last block");
+            }
+            sleep_until_tai(wake.min(now + 50_000_000));
+        }
+        if stop.load(Relaxed) {
+            break;
+        }
+        let now = tai_ns();
+        if now > wake + ONE_SECOND {
+            metrics.clock_jumps.fetch_add(1, Relaxed);
+            head = (index_at(now) / commit + 1) * commit;
+            continue;
+        }
+        if now > wake + block_ns {
+            metrics.late_blocks.fetch_add(1, Relaxed);
+        }
+        read_ports(&mut ports, &mut player, head, config, metrics);
+        player.push(card_ok.load(Relaxed), metrics);
+        metrics.last_block_ns.store(now, Relaxed);
+        metrics.blocks_written.fetch_add(1, Relaxed);
+        head += commit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fifo;
+    use std::sync::mpsc::channel;
+
+    /// A source that plays a ramp: sample `i` has the value `i as f32`.
+    struct Ramp;
+    impl Source for Ramp {
+        fn read(
+            &mut self,
+            end: u64,
+            count: usize,
+            planes: &mut [Vec<f32>],
+        ) -> Result<(), SourceError> {
+            for (c, plane) in planes.iter_mut().enumerate() {
+                for (i, v) in plane.iter_mut().take(count).enumerate() {
+                    *v = (end - count as u64 + i as u64) as f32 + c as f32 * 1e6;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct Fails(SourceError);
+    impl Source for Fails {
+        fn read(&mut self, _: u64, _: usize, _: &mut [Vec<f32>]) -> Result<(), SourceError> {
+            Err(self.0)
+        }
+    }
+
+    fn setup(
+        channels: usize,
+        commit: usize,
+    ) -> (Vec<PlayPort>, std::sync::mpsc::Sender<Connection>) {
+        let (tx, rx) = channel();
+        (
+            vec![PlayPort::new(0..channels, rx, commit, channel().0)],
+            tx,
+        )
+    }
+
+    fn pop_frames(cons: &mut rtrb::Consumer<f32>, frames: usize, channels: usize) -> Vec<f32> {
+        let chunk = cons.read_chunk(frames * channels).unwrap();
+        let (a, b) = chunk.as_slices();
+        let v: Vec<f32> = a.iter().chain(b).copied().collect();
+        chunk.commit_all();
+        v
+    }
+
+    #[test]
+    fn a_connected_source_is_read_a_delay_behind_the_head() {
+        let (mut ports, tx) = setup(2, 48);
+        let (prod, mut cons) = fifo(4096, 2);
+        let mut player = BlockPlayer::new(prod, 4096, 2, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 144,
+        };
+        let m = Metrics::default();
+        tx.send(Some(Box::new(Ramp))).unwrap();
+        read_ports(&mut ports, &mut player, 10_000, &config, &m);
+        assert_eq!(player.push(true, &m), Pushed::Frames(48));
+        let v = pop_frames(&mut cons, 48, 2);
+        // first frame is sample 10_000 - 144 - 48
+        assert_eq!(v[0], 9808.0);
+        assert_eq!(v[1], 9808.0 + 1e6);
+        assert_eq!(v[2 * 47], 9855.0);
+        assert_eq!(m.sources_connected.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn no_flow_or_a_missed_block_is_silence() {
+        let (mut ports, tx) = setup(2, 48);
+        let (prod, mut cons) = fifo(4096, 2);
+        let mut player = BlockPlayer::new(prod, 4096, 2, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 144,
+        };
+        let m = Metrics::default();
+        read_ports(&mut ports, &mut player, 10_000, &config, &m);
+        player.push(true, &m);
+        assert!(pop_frames(&mut cons, 48, 2).iter().all(|&v| v == 0.0));
+        tx.send(Some(Box::new(Fails(SourceError::Missed)))).unwrap();
+        read_ports(&mut ports, &mut player, 10_048, &config, &m);
+        player.push(true, &m);
+        assert!(pop_frames(&mut cons, 48, 2).iter().all(|&v| v == 0.0));
+        assert_eq!(m.source_misses.load(Relaxed), 1);
+        assert!(ports[0].connected(), "a miss keeps the source");
+        tx.send(Some(Box::new(Fails(SourceError::Gone)))).unwrap();
+        read_ports(&mut ports, &mut player, 10_096, &config, &m);
+        assert!(!ports[0].connected(), "a vanished flow drops the source");
+        tx.send(None).unwrap();
+        read_ports(&mut ports, &mut player, 10_144, &config, &m);
+        assert_eq!(m.sources_connected.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn two_ports_play_on_their_own_channels() {
+        let (tx1, rx1) = channel();
+        let (tx2, rx2) = channel();
+        let mut ports = vec![
+            PlayPort::new(0..1, rx1, 48, channel().0),
+            PlayPort::new(1..3, rx2, 48, channel().0),
+        ];
+        let (prod, mut cons) = fifo(4096, 3);
+        let mut player = BlockPlayer::new(prod, 4096, 3, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 48,
+        };
+        let m = Metrics::default();
+        tx1.send(None).unwrap();
+        tx2.send(Some(Box::new(Ramp))).unwrap();
+        read_ports(&mut ports, &mut player, 5000, &config, &m);
+        player.push(true, &m);
+        let v = pop_frames(&mut cons, 48, 3);
+        assert_eq!(v[0], 0.0, "port 1 has no flow");
+        assert_eq!(v[1], 4904.0);
+        assert_eq!(v[2], 4904.0 + 1e6);
+    }
+
+    /// The card takes one period per `period` frames of its own time; the platform
+    /// pushes one block per millisecond. At `ppm` the card runs fast (> 0) or slow.
+    fn run_sim(ppm: f64, period: usize, blocks: usize) -> (Metrics, usize, f64, f32) {
+        let channels = 2;
+        let commit = 48;
+        let target = commit + period;
+        let capacity = 16384;
+        let (prod, mut cons) = fifo(capacity, channels);
+        let mut player = BlockPlayer::new(prod, capacity, channels, commit, target, period);
+        let (mut ports, tx) = setup(channels, commit);
+        // a source of a 1 kHz sine, continuous in the index
+        struct Sine;
+        impl Source for Sine {
+            fn read(
+                &mut self,
+                end: u64,
+                count: usize,
+                planes: &mut [Vec<f32>],
+            ) -> Result<(), SourceError> {
+                for plane in planes.iter_mut() {
+                    for (i, v) in plane.iter_mut().take(count).enumerate() {
+                        let n = end - count as u64 + i as u64;
+                        *v = ((n % 48) as f64 / 48.0 * std::f64::consts::TAU).sin() as f32 * 0.5;
+                    }
+                }
+                Ok(())
+            }
+        }
+        tx.send(Some(Box::new(Sine))).unwrap();
+        let config = PlayerConfig { commit, delay: 144 };
+        let m = Metrics::default();
+        let rate = 1.0 + ppm * 1e-6;
+        let mut owed = 0.0;
+        let mut primed = false;
+        let mut head = 100_000u64;
+        let mut last: Option<f32> = None;
+        let mut worst = 0.0f32;
+        let mut after_start_underruns = 0;
+        for i in 0..blocks {
+            read_ports(&mut ports, &mut player, head, &config, &m);
+            player.push(true, &m);
+            head += commit as u64;
+            owed += commit as f64 * rate;
+            while owed >= period as f64 {
+                owed -= period as f64;
+                let have = cons.slots() / channels;
+                if !primed && have >= target {
+                    primed = true;
+                }
+                if primed && have >= period {
+                    let v = pop_frames(&mut cons, period, channels);
+                    for f in 0..period {
+                        let x = v[f * channels];
+                        if let Some(l) = last {
+                            worst = worst.max((x - l).abs());
+                        }
+                        last = Some(x);
+                    }
+                } else if primed {
+                    primed = false;
+                    last = None;
+                    if i > 2000 {
+                        after_start_underruns += 1;
+                    }
+                }
+            }
+        }
+        let fill = player.fill_frames();
+        (m, after_start_underruns, fill as f64, worst)
+    }
+
+    #[test]
+    fn a_drifting_card_is_followed_without_underruns() {
+        for ppm in [-100.0, 0.0, 100.0] {
+            let (m, underruns, fill, worst) = run_sim(ppm, 48, 60_000);
+            assert_eq!(underruns, 0, "{ppm} ppm");
+            assert_eq!(m.overruns.load(Relaxed), 0, "{ppm} ppm");
+            assert_eq!(m.resyncs.load(Relaxed), 0, "{ppm} ppm");
+            assert!((fill - 96.0).abs() <= 96.0, "{ppm} ppm: fill {fill}");
+            assert!(worst < 0.1, "{ppm} ppm: step {worst}");
+        }
+    }
+
+    #[test]
+    fn a_large_period_needs_no_resyncs() {
+        for period in [480, 1024] {
+            let (m, underruns, _, _) = run_sim(50.0, period, 30_000);
+            assert_eq!(underruns, 0, "period {period}");
+            assert_eq!(m.resyncs.load(Relaxed), 0, "period {period}");
+        }
+    }
+
+    #[test]
+    fn a_missing_card_drops_blocks_instead_of_filling_the_fifo() {
+        let (mut ports, _tx) = setup(2, 48);
+        let (prod, cons) = fifo(1024, 2);
+        let mut player = BlockPlayer::new(prod, 1024, 2, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 48,
+        };
+        let m = Metrics::default();
+        for i in 0..100u64 {
+            read_ports(&mut ports, &mut player, 5000 + i * 48, &config, &m);
+            assert_eq!(player.push(false, &m), Pushed::NoCard);
+        }
+        assert_eq!(cons.slots(), 0);
+    }
+
+    #[test]
+    fn a_card_that_stops_taking_makes_the_player_drop_blocks() {
+        let (mut ports, _tx) = setup(2, 48);
+        let (prod, _cons) = fifo(2048, 2);
+        let mut player = BlockPlayer::new(prod, 2048, 2, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 48,
+        };
+        let m = Metrics::default();
+        let mut dropped = 0;
+        for i in 0..200u64 {
+            read_ports(&mut ports, &mut player, 5000 + i * 48, &config, &m);
+            if player.push(true, &m) == Pushed::Dropped {
+                dropped += 1;
+            }
+        }
+        assert!(dropped > 100, "dropped {dropped}");
+        assert!(player.fill_frames() < 2048);
+    }
+}
