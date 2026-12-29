@@ -5,6 +5,11 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
+First release with capture, NMOS and playback (the tag v0.1.0 was set before the version was
+bumped and has no image). Not measured on hardware yet.
+
 ### Added
 - Playback (M3): MXL flows to the card. NMOS receivers (IS-05 activation opens the flow, also
   for a flow that appears later and for saved connections), reader thread on the TAI grid,
