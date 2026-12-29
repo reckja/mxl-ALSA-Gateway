@@ -30,6 +30,9 @@
 | D13 | `GATEWAY_RT_PRIORITY` accepts `off` and `0` as unset. | Matches the documented default. |
 | D14 | Ids follow `mxl-nmos` `derive_id(seed, key)` (same namespace as the platform); domain id key `mxl-output-domain`, flow id key `output/<label>/mxl-flow`. | Keeps ids compatible with the audio player and mixer. |
 | D15 | Servo: at most one sample per block; a fill more than 4 blocks from the target asks for a resync (drop or pad, then `reset`). | With `COMMIT_SAMPLES` 4800 the correction is only about 200 ppm; keep commits small. |
+| D16 | Playback reads a fixed `PLAYBACK_DELAY_SAMPLES` (default 3 blocks) behind the clock, not the adaptive delay of the mixer. | Simple and predictable; tune on hardware. |
+| D17 | Playback opens a flow in a short-lived thread (retry every 500 ms) so IS-05 never waits for media. | Matches the `mxl-nmos` activation contract. |
+| D18 | Receivers carry no channel-count constraint set; a flow with the wrong channel count is refused at open (logged once). | The designer connects only equal channel counts anyway. |
 
 ## Platform contract V1 to V14
 
@@ -54,9 +57,6 @@
 
 Nothing yet. Every statement about latency in the documentation is a goal until a
 measurement is listed here.
-| D16 | Playback reads a fixed `PLAYBACK_DELAY_SAMPLES` (default 3 blocks) behind the clock, not the adaptive delay of the mixer. | Simple and predictable; tune on hardware. |
-| D17 | Playback opens a flow in a short-lived thread (retry every 500 ms) so IS-05 never waits for media. | Matches the `mxl-nmos` activation contract. |
-| D18 | Receivers carry no channel-count constraint set; a flow with the wrong channel count is refused at open (logged once). | The designer connects only equal channel counts anyway. |
 
 ## Known gaps of M1 (from review)
 
