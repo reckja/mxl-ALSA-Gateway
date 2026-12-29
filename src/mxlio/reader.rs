@@ -82,9 +82,14 @@ impl Source for MxlSource {
             if a.len() + b.len() < count * 4 {
                 return Err(SourceError::Missed);
             }
-            let samples = a.chunks_exact(4).chain(b.chunks_exact(4)).take(count);
+            let samples = a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .chain(b.as_chunks::<4>().0)
+                .take(count);
             for (out, chunk) in plane.iter_mut().zip(samples) {
-                *out = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                *out = f32::from_ne_bytes(*chunk);
             }
         }
         Ok(())
