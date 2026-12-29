@@ -5,6 +5,13 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+### Added
+- Playback (M3): MXL flows to the card. NMOS receivers (IS-05 activation opens the flow, also
+  for a flow that appears later and for saved connections), reader thread on the TAI grid,
+  drift servo toward the card, card thread with priming and underrun handling, new setting
+  `PLAYBACK_DELAY_SAMPLES`, metrics `source_misses_total` and `sources_connected`. Not yet measured
+  on hardware.
+
 ## [0.1.0-rc.1] - 2026-12-22
 
 First pre-release for hardware tests: capture only, not measured on hardware yet.

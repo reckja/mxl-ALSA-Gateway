@@ -3,13 +3,14 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
-use mxl_alsa_gateway::capture::{run_card, Card, CardConfig, OpenError};
+use mxl_alsa_gateway::capture::{run_card, run_playback_card, Card, CardConfig, OpenError};
 use mxl_alsa_gateway::config::{Config, MXL_REVISION};
 use mxl_alsa_gateway::engine::{fifo, run_writer, BlockMaker, Port, WriterConfig};
 use mxl_alsa_gateway::groups::{ports, Direction};
 use mxl_alsa_gateway::metrics::Metrics;
 use mxl_alsa_gateway::mxlio::{self, audio_flow_def, domain, writer::WriterInstance};
 use mxl_alsa_gateway::nmos;
+use mxl_alsa_gateway::player::{run_player, BlockPlayer, PlayPort, PlayerConfig};
 use mxl_alsa_gateway::state;
 use mxl_alsa_gateway::{rt, timing};
 
@@ -57,12 +58,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<u8, (u8, String)> {
     let config = Config::load().map_err(|e| (EXIT_CONFIG, e))?;
-    if config.direction != Direction::Capture {
-        return Err((
-            EXIT_CONFIG,
-            "ALSA_DIRECTION=playback is not implemented in this version".into(),
-        ));
-    }
+    let capture = config.direction == Direction::Capture;
     install_signals();
     let metrics = Arc::new(Metrics::default());
     let stop = Arc::new(AtomicBool::new(false));
@@ -101,6 +97,7 @@ fn run() -> Result<u8, (u8, String)> {
     // configuration error (exit 78); a missing or busy card is retried by the card thread.
     let card_config = CardConfig {
         device: config.alsa_device.clone(),
+        direction: config.direction,
         channels: config.alsa_channels,
         format: config.format,
         period_frames: config.period_frames,
@@ -126,21 +123,32 @@ fn run() -> Result<u8, (u8, String)> {
     // MXL: library, own output domain, one flow per port
     let api = mxlio::load().map_err(|e| (EXIT_UNAVAILABLE, e))?;
     domain::check_scan_path(&config.scan_path).map_err(|e| (EXIT_UNAVAILABLE, e))?;
-    let out = domain::ensure_output_domain(
-        &config.output_domain_dir,
-        config.output_domain_id,
-        &config.nmos_label,
-        config.history_ns,
-    )
-    .map_err(|e| (EXIT_UNAVAILABLE, format!("output domain: {e}")))?;
-    tracing::info!(
-        "output domain {} at {}",
-        out.id,
-        config.output_domain_dir.display()
-    );
-    let instance = Arc::new(
-        WriterInstance::new(api, &config.output_domain_dir).map_err(|e| (EXIT_UNAVAILABLE, e))?,
-    );
+    // capture publishes flows in its own output domain; playback only reads
+    let out = if capture {
+        let out = domain::ensure_output_domain(
+            &config.output_domain_dir,
+            config.output_domain_id,
+            &config.nmos_label,
+            config.history_ns,
+        )
+        .map_err(|e| (EXIT_UNAVAILABLE, format!("output domain: {e}")))?;
+        tracing::info!(
+            "output domain {} at {}",
+            out.id,
+            config.output_domain_dir.display()
+        );
+        Some(out)
+    } else {
+        None
+    };
+    let instance = if capture {
+        Some(Arc::new(
+            WriterInstance::new(api.clone(), &config.output_domain_dir)
+                .map_err(|e| (EXIT_UNAVAILABLE, e))?,
+        ))
+    } else {
+        None
+    };
     // the NMOS node needs a runtime; the audio threads do not use it
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -148,52 +156,92 @@ fn run() -> Result<u8, (u8, String)> {
         .build()
         .map_err(|e| (EXIT_UNAVAILABLE, format!("runtime: {e}")))?;
     let _enter = runtime.enter();
-    let node = nmos::create_node(&config).map_err(|e| (EXIT_CONFIG, e))?;
     let port_defs = ports(config.direction, &config.groups);
-    let mut port_list = Vec::new();
-    for port in &port_defs {
-        let ids = nmos::output_ids(&node, &config.nmos_seed, port);
-        let flow = ids.mxl_flow;
-        let def = audio_flow_def(
-            flow,
-            ids.source,
-            ids.device,
-            &format!("{} {}", config.nmos_label, port.label),
-            port.channels as usize,
-        );
-        let writer = instance
-            .create_samples_writer(&def, config.commit_samples)
-            .map_err(|e| (EXIT_UNAVAILABLE, format!("flow {}: {e}", port.label)))?;
-        if !writer.created
-            && (writer.commit_hint != config.commit_samples
-                || writer.channels != port.channels as usize)
-        {
-            return Err((
-                EXIT_UNAVAILABLE,
-                format!(
-                    "flow {flow} of {} exists with {} channels and commit hint {}; remove {} and restart",
-                    port.label,
-                    writer.channels,
-                    writer.commit_hint,
-                    config.output_domain_dir.display()
-                ),
+    let commit = config.commit_samples as usize;
+    let channels = config.alsa_channels as usize;
+
+    // playback: one control channel per receiver, from the activations to the audio thread
+    let mut play_ports = Vec::new();
+    let hub = if capture {
+        None
+    } else {
+        let mut hub_ports = std::collections::HashMap::new();
+        for port in &port_defs {
+            let (tx, rx) = std::sync::mpsc::channel();
+            hub_ports.insert(
+                nmos::port_key(&port.label),
+                Arc::new(nmos::HubPort::new(tx, port.channels as usize)),
+            );
+            play_ports.push(PlayPort::new(
+                port.first_channel as usize..(port.first_channel + port.channels) as usize,
+                rx,
+                commit,
             ));
         }
-        tracing::info!(
-            "flow {flow} for {} ({} ch, ring {} samples, commit hint {})",
-            port.label,
-            port.channels,
-            writer.buffer_length,
-            writer.commit_hint
+        // a read waits for the data for at most a quarter of a block
+        let timeout = std::time::Duration::from_nanos(
+            (commit as u64 * 1_000_000_000 / 48_000 / 4).max(100_000),
         );
-        port_list.push(Port {
-            channels: port.first_channel as usize..(port.first_channel + port.channels) as usize,
-            sink: Box::new(writer),
-        });
+        Some(Arc::new(nmos::Hub {
+            api: api.clone(),
+            stop: stop.clone(),
+            read_timeout: timeout,
+            ports: hub_ports,
+        }))
+    };
+    let node = nmos::create_node(&config, hub).map_err(|e| (EXIT_CONFIG, e))?;
+
+    let mut port_list = Vec::new();
+    if let Some(instance) = &instance {
+        for port in &port_defs {
+            let ids = nmos::output_ids(&node, &config.nmos_seed, port);
+            let flow = ids.mxl_flow;
+            let def = audio_flow_def(
+                flow,
+                ids.source,
+                ids.device,
+                &format!("{} {}", config.nmos_label, port.label),
+                port.channels as usize,
+            );
+            let writer = instance
+                .create_samples_writer(&def, config.commit_samples)
+                .map_err(|e| (EXIT_UNAVAILABLE, format!("flow {}: {e}", port.label)))?;
+            if !writer.created
+                && (writer.commit_hint != config.commit_samples
+                    || writer.channels != port.channels as usize)
+            {
+                return Err((
+                    EXIT_UNAVAILABLE,
+                    format!(
+                        "flow {flow} of {} exists with {} channels and commit hint {}; remove {} and restart",
+                        port.label,
+                        writer.channels,
+                        writer.commit_hint,
+                        config.output_domain_dir.display()
+                    ),
+                ));
+            }
+            tracing::info!(
+                "flow {flow} for {} ({} ch, ring {} samples, commit hint {})",
+                port.label,
+                port.channels,
+                writer.buffer_length,
+                writer.commit_hint
+            );
+            port_list.push(Port {
+                channels: port.first_channel as usize
+                    ..(port.first_channel + port.channels) as usize,
+                sink: Box::new(writer),
+            });
+        }
     }
     for port in &port_defs {
-        let ids = nmos::output_ids(&node, &config.nmos_seed, port);
-        nmos::insert_output(&node, &config, port, &ids).map_err(|e| (EXIT_CONFIG, e))?;
+        if capture {
+            let ids = nmos::output_ids(&node, &config.nmos_seed, port);
+            nmos::insert_output(&node, &config, port, &ids).map_err(|e| (EXIT_CONFIG, e))?;
+        } else {
+            nmos::insert_input(&node, &config, port).map_err(|e| (EXIT_CONFIG, e))?;
+        }
     }
     runtime.block_on(node.restore(state::load_connections(&config.state_dir)));
     let nmos_addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.nmos_port));
@@ -215,39 +263,61 @@ fn run() -> Result<u8, (u8, String)> {
     }
     metrics.flows_ready.store(true, Relaxed);
 
-    // card thread and writer thread
-    let target = config
-        .fifo_target
-        .map_or(config.commit_samples as usize + period, |t| t as usize);
-    let commit = config.commit_samples as usize;
-    let channels = config.alsa_channels as usize;
+    // card thread and the thread on the commit grid
+    let target = config.fifo_target.map_or(commit + period, |t| t as usize);
     let (producer, consumer) = fifo((target * 8).max(4800), channels);
+    let capacity = (target * 8).max(4800);
     let card_ok = Arc::new(AtomicBool::new(false));
-    let card = {
-        let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
-        let priority = config.rt_priority;
-        std::thread::spawn(move || run_card(&card_config, producer, &m, &ok, &s, priority))
+    let priority = config.rt_priority;
+    let (card, grid) = if capture {
+        let card = {
+            let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
+            std::thread::spawn(move || run_card(&card_config, producer, &m, &ok, &s, priority))
+        };
+        let grid = {
+            let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
+            std::thread::spawn(move || {
+                raise_priority("writer", priority);
+                let maker = BlockMaker::new(consumer, channels, commit, target, period);
+                run_writer(&WriterConfig { commit }, maker, port_list, &m, &ok, &s);
+            })
+        };
+        (card, grid)
+    } else {
+        let card = {
+            let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
+            std::thread::spawn(move || {
+                run_playback_card(&card_config, consumer, target, &m, &ok, &s, priority)
+            })
+        };
+        let grid = {
+            let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
+            let delay = config.playback_delay as usize;
+            std::thread::spawn(move || {
+                raise_priority("player", priority);
+                let player = BlockPlayer::new(producer, capacity, channels, commit, target, period);
+                run_player(
+                    &PlayerConfig { commit, delay },
+                    player,
+                    play_ports,
+                    &m,
+                    &ok,
+                    &s,
+                );
+            })
+        };
+        (card, grid)
     };
-    let writer = {
-        let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
-        let priority = config.rt_priority;
-        std::thread::spawn(move || {
-            if let Some(p) = priority {
-                // SAFETY: pthread_self is always valid.
-                if let Err(e) = rt::set_thread_fifo(unsafe { libc::pthread_self() }, p) {
-                    tracing::warn!("writer thread: SCHED_FIFO {p} failed: {e}");
-                }
-            }
-            let maker = BlockMaker::new(consumer, channels, commit, target, period);
-            run_writer(&WriterConfig { commit }, maker, port_list, &m, &ok, &s);
-        })
-    };
-    tracing::info!("running: {} -> MXL", config.alsa_device);
+    if capture {
+        tracing::info!("running: {} -> MXL", config.alsa_device);
+    } else {
+        tracing::info!("running: MXL -> {}", config.alsa_device);
+    }
 
     let mut failure = None;
     while !TERM.load(Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));
-        if writer.is_finished() || card.is_finished() || web.is_finished() {
+        if grid.is_finished() || card.is_finished() || web.is_finished() {
             failure = Some("an audio or web thread ended unexpectedly".to_string());
             break;
         }
@@ -257,13 +327,13 @@ fn run() -> Result<u8, (u8, String)> {
     // leave the registry first, then wait for the threads (at most SHUTDOWN_TIMEOUT_S)
     runtime.block_on(node.shutdown(config.shutdown_timeout));
     let deadline = std::time::Instant::now() + config.shutdown_timeout;
-    while !(writer.is_finished() && card.is_finished() && web.is_finished())
+    while !(grid.is_finished() && card.is_finished() && web.is_finished())
         && std::time::Instant::now() < deadline
     {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    if writer.is_finished() {
-        let _ = writer.join();
+    if grid.is_finished() {
+        let _ = grid.join();
     }
     if card.is_finished() {
         let _ = card.join();
@@ -274,9 +344,13 @@ fn run() -> Result<u8, (u8, String)> {
     if let Some(message) = failure {
         return Err((1, message));
     }
-    if config.cleanup_on_exit && !out.foreign {
-        if let Err(e) = domain::remove_output_domain(&config.output_domain_dir, &config.scan_path) {
-            tracing::warn!("{e}");
+    if let Some(out) = out {
+        if config.cleanup_on_exit && !out.foreign {
+            if let Err(e) =
+                domain::remove_output_domain(&config.output_domain_dir, &config.scan_path)
+            {
+                tracing::warn!("{e}");
+            }
         }
     }
     Ok(if TERM_SIGNAL.load(Relaxed) == libc::SIGTERM {
@@ -284,4 +358,14 @@ fn run() -> Result<u8, (u8, String)> {
     } else {
         0
     })
+}
+
+/// Give the calling thread SCHED_FIFO when asked for (logs and goes on if it fails).
+fn raise_priority(name: &str, priority: Option<u8>) {
+    if let Some(p) = priority {
+        // SAFETY: pthread_self is always valid.
+        if let Err(e) = rt::set_thread_fifo(unsafe { libc::pthread_self() }, p) {
+            tracing::warn!("{name} thread: SCHED_FIFO {p} failed: {e}");
+        }
+    }
 }

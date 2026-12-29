@@ -160,6 +160,42 @@ pub fn deinterleave(
     Ok(frames)
 }
 
+/// Convert interleaved `f32` samples to interleaved integer samples (the reverse of
+/// `decode_interleaved`). Values outside -1.0 to 1.0 are clipped, NaN becomes 0.
+/// `dst` must hold `src.len() * format.bytes()` bytes.
+pub fn encode_interleaved(
+    format: SampleFormat,
+    src: &[f32],
+    dst: &mut [u8],
+) -> Result<(), ConvertError> {
+    let sample = format.bytes();
+    if dst.len() < src.len() * sample {
+        return Err(ConvertError::ShortBuffer);
+    }
+    let clean = |x: f32| if x.is_nan() { 0.0 } else { x.clamp(-1.0, 1.0) };
+    for (b, &x) in dst.chunks_exact_mut(sample).zip(src) {
+        match format {
+            SampleFormat::S16Le => {
+                let v = (clean(x) * S16_SCALE).round().clamp(-32_768.0, 32_767.0) as i16;
+                b.copy_from_slice(&v.to_le_bytes());
+            }
+            SampleFormat::S24_3Le => {
+                let v = (clean(x) * S24_SCALE)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
+                b.copy_from_slice(&v.to_le_bytes()[..3]);
+            }
+            SampleFormat::S32Le => {
+                let v = (f64::from(clean(x)) * S32_SCALE)
+                    .round()
+                    .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
+                b.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Convert one buffer per channel to the interleaved format and write `frames`
 /// frames to `dst`. Values outside -1.0 to 1.0 are clipped. `dst` must hold at
 /// least `frames` frames; the function fills exactly those bytes.
@@ -217,6 +253,39 @@ pub fn interleave(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_reverses_decode_and_clips() {
+        for format in [
+            SampleFormat::S16Le,
+            SampleFormat::S24_3Le,
+            SampleFormat::S32Le,
+        ] {
+            let src = [0.0f32, 0.5, -0.5, 1.0, -1.0, 2.0, -3.0, f32::NAN, 0.25];
+            let mut bytes = vec![0u8; src.len() * format.bytes()];
+            encode_interleaved(format, &src, &mut bytes).unwrap();
+            let mut back = vec![0.0f32; src.len()];
+            decode_interleaved(format, &bytes, &mut back).unwrap();
+            assert_eq!(back[0], 0.0);
+            assert_eq!(back[1], 0.5);
+            assert_eq!(back[2], -0.5);
+            assert!(back[3] > 0.9999 && back[3] <= 1.0);
+            assert_eq!(back[4], -1.0);
+            assert!(back[5] > 0.9999 && back[5] <= 1.0, "clipped high");
+            assert_eq!(back[6], -1.0, "clipped low");
+            assert_eq!(back[7], 0.0, "NaN is silence");
+            assert_eq!(back[8], 0.25);
+        }
+    }
+
+    #[test]
+    fn encode_checks_the_buffer_size() {
+        let mut bytes = [0u8; 3];
+        assert_eq!(
+            encode_interleaved(SampleFormat::S16Le, &[0.0, 0.0], &mut bytes),
+            Err(ConvertError::ShortBuffer)
+        );
+    }
 
     fn planar(frames: usize, channels: usize) -> Vec<Vec<f32>> {
         vec![vec![0.0; frames]; channels]

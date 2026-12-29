@@ -14,6 +14,7 @@ pub mod ids;
 pub mod metrics;
 pub mod mxlio;
 pub mod nmos;
+pub mod player;
 pub mod resample;
 pub mod rt;
 pub mod servo;
