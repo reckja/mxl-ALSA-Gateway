@@ -47,6 +47,8 @@ pub struct Config {
     pub nmos_port: u16,
     pub nmos_seed: String,
     pub nmos_label: String,
+    /// The NMOS node settings (registry, host address, tags), checked by `mxl-nmos`.
+    pub nmos: mxl_nmos::Settings,
     pub scan_path: PathBuf,
     pub output_domain_dir: PathBuf,
     pub output_domain_id: Uuid,
@@ -141,8 +143,16 @@ impl Config {
             None => None,
             Some(_) => Some(number("FIFO_TARGET_SAMPLES", 0, 1, 48_000)? as u32),
         };
+        let nmos_label = text("NMOS_LABEL", "ALSA Gateway");
+        let nmos_port_value = number("NMOS_PORT", u64::from(DEFAULT_NMOS_PORT), 1, 65_534)? as u16;
+        let mut nmos = mxl_nmos::Settings::new(nmos_label.clone(), nmos_port_value);
+        nmos.apply_vars(|name| get(name))
+            .map_err(|e| e.to_string())?;
+        nmos.description = "MXL ALSA gateway".into();
+        nmos.service_name_prefix = "mxl-alsa-gateway".into();
         let nmos_seed =
             get("NMOS_SEED").map_or_else(|| alsa_device.clone(), |v| v.trim().to_string());
+        nmos.seed = Some(nmos_seed.clone());
         let output_domain_id = match get("MXL_OUTPUT_DOMAIN_ID") {
             Some(v) => Uuid::parse_str(v.trim())
                 .map_err(|_| format!("MXL_OUTPUT_DOMAIN_ID: '{}' is not a UUID", v.trim()))?,
@@ -171,8 +181,9 @@ impl Config {
             fifo_target,
             state_dir: PathBuf::from(text("STATE_DIR", "/config")),
             web_port: number("WEB_PORT", u64::from(DEFAULT_WEB_PORT), 1, 65_535)? as u16,
-            nmos_port: number("NMOS_PORT", u64::from(DEFAULT_NMOS_PORT), 1, 65_534)? as u16,
-            nmos_label: text("NMOS_LABEL", "ALSA Gateway"),
+            nmos_port: nmos_port_value,
+            nmos_label: nmos_label.clone(),
+            nmos,
             nmos_seed,
             scan_path,
             output_domain_dir,
