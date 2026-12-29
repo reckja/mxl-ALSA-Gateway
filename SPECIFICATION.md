@@ -132,8 +132,8 @@ wake-up commits directly, MAY be measured later as an optimisation.
    group. An IS-05 activation with `master_enable` true and a known `mxl_flow_id`
    makes the gateway open that flow in the named domain. A flow that does not
    exist yet is opened as soon as it appears (retry every 500 ms); the activation
-   itself never waits. A flow with another channel count or sample rate is
-   refused. `master_enable` false closes the reader. The connections are saved
+   itself never waits. A flow with another channel count or sample rate is not
+   opened (logged once; the gateway keeps trying). `master_enable` false closes the reader. The connections are saved
    and restored at start (section 7).
 2. The **player thread** runs on the same TAI grid as the capture writer. In the
    block that ends at index `h` it reads each connected flow at

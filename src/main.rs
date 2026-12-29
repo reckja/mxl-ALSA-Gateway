@@ -162,6 +162,10 @@ fn run() -> Result<u8, (u8, String)> {
 
     // playback: one control channel per receiver, from the activations to the audio thread
     let mut play_ports = Vec::new();
+    // old sources are dropped (munmap, close) off the audio thread
+    let (graveyard, dead) =
+        std::sync::mpsc::channel::<Box<dyn mxl_alsa_gateway::player::Source + Send>>();
+    std::thread::spawn(move || while dead.recv().is_ok() {});
     let hub = if capture {
         None
     } else {
@@ -176,6 +180,7 @@ fn run() -> Result<u8, (u8, String)> {
                 port.first_channel as usize..(port.first_channel + port.channels) as usize,
                 rx,
                 commit,
+                graveyard.clone(),
             ));
         }
         // a read waits for the data for at most a quarter of a block
@@ -187,6 +192,8 @@ fn run() -> Result<u8, (u8, String)> {
             stop: stop.clone(),
             read_timeout: timeout,
             ports: hub_ports,
+            scan_path: config.scan_path.clone(),
+            own: config.output_domain_dir.clone(),
         }))
     };
     let node = nmos::create_node(&config, hub).map_err(|e| (EXIT_CONFIG, e))?;
@@ -243,7 +250,9 @@ fn run() -> Result<u8, (u8, String)> {
             nmos::insert_input(&node, &config, port).map_err(|e| (EXIT_CONFIG, e))?;
         }
     }
-    runtime.block_on(node.restore(state::load_connections(&config.state_dir)));
+    for e in runtime.block_on(node.restore(state::load_connections(&config.state_dir))) {
+        tracing::warn!("restoring a saved connection failed: {e:?}");
+    }
     let nmos_addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.nmos_port));
     let nmos_server = runtime
         .block_on(node.bind(nmos_addr))

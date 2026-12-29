@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mxl_nmos::{
-    add_group_hint, media_types, Activation, Channel, Device, Flow, Format, MxlDomain, Node,
+    add_group_hint, media_types, Activation, Cause, Channel, Device, Flow, Format, MxlDomain, Node,
     NodeImplementation, Rational, Receiver, Rejected, ResourceType, Role, Sender, Source,
 };
 use uuid::Uuid;
@@ -72,51 +72,79 @@ pub struct Hub {
     pub read_timeout: Duration,
     /// Receiver key to port.
     pub ports: HashMap<String, Arc<HubPort>>,
+    /// Where the domains are looked up when only their id is known (after a restore).
+    pub scan_path: PathBuf,
+    pub own: PathBuf,
 }
 
 const RETRY: Duration = Duration::from_millis(500);
 
 impl Hub {
     /// Apply an activation of a receiver. Never waits for the flow: a flow that does
-    /// not exist yet is opened by a short-lived thread as soon as it appears.
+    /// not exist yet (or a domain that is not there yet, after a restore) is opened by
+    /// a short-lived thread as soon as it appears.
     pub fn activate(self: &Arc<Self>, activation: &Activation) -> Result<(), Rejected> {
         let Some(port) = self.ports.get(&activation.key).cloned() else {
             return Err(Rejected(format!("unknown receiver {}", activation.key)));
         };
-        // every activation ends the connect attempts of the one before
-        let generation = port.generation.fetch_add(1, Relaxed) + 1;
-        let send = |c: Connection| {
-            if let Ok(tx) = port.control.lock() {
-                let _ = tx.send(c);
+        // validate first: a refused activation changes nothing
+        let target = if activation.master_enable {
+            let Some(flow) = activation.mxl_flow_id else {
+                return Err(Rejected("the connection names no flow".into()));
+            };
+            if activation.domain_path.is_none()
+                && !(activation.cause == Cause::Restore && activation.mxl_domain_id.is_some())
+            {
+                return Err(Rejected("the connection names no known domain".into()));
             }
+            Some((
+                flow,
+                activation.domain_path.clone(),
+                activation.mxl_domain_id,
+            ))
+        } else {
+            None
         };
-        if !activation.master_enable {
-            send(None);
+        // every activation ends the connect attempts of the one before; the generation
+        // changes under the lock, so a stale attempt can never send after it
+        let generation = {
+            let Ok(tx) = port.control.lock() else {
+                return Err(Rejected("receiver is shutting down".into()));
+            };
+            let generation = port.generation.fetch_add(1, Relaxed) + 1;
+            let _ = tx.send(None);
+            generation
+        };
+        let Some((flow, path, domain_id)) = target else {
             return Ok(());
-        }
-        let (Some(path), Some(flow)) = (activation.domain_path.clone(), activation.mxl_flow_id)
-        else {
-            send(None);
-            return Err(Rejected(
-                "the connection names no known domain or flow".into(),
-            ));
         };
         let hub = self.clone();
         let key = activation.key.clone();
         std::thread::spawn(move || {
             let mut logged = false;
             while !hub.stop.load(Relaxed) && port.generation.load(Relaxed) == generation {
-                match MxlSource::open(
-                    hub.api.clone(),
-                    &path,
-                    flow,
-                    port.channels,
-                    hub.read_timeout,
-                ) {
+                let path = path.clone().or_else(|| {
+                    let id = domain_id?;
+                    domain::scan(&hub.scan_path, &hub.own)
+                        .into_iter()
+                        .find(|d| d.id == id)
+                        .map(|d| d.path)
+                });
+                let opened = match path {
+                    Some(path) => MxlSource::open(
+                        hub.api.clone(),
+                        &path,
+                        flow,
+                        port.channels,
+                        hub.read_timeout,
+                    ),
+                    None => Err("domain not found yet".to_string()),
+                };
+                match opened {
                     Ok(source) => {
-                        if port.generation.load(Relaxed) == generation {
-                            tracing::info!("receiver {key}: connected to flow {flow}");
-                            if let Ok(tx) = port.control.lock() {
+                        if let Ok(tx) = port.control.lock() {
+                            if port.generation.load(Relaxed) == generation {
+                                tracing::info!("receiver {key}: connected to flow {flow}");
                                 let _ = tx.send(Some(Box::new(source)));
                             }
                         }

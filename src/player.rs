@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
 use crate::metrics::Metrics;
 use crate::resample::stretch;
@@ -41,16 +41,24 @@ pub struct PlayPort {
     /// Connection changes from the NMOS side, applied at the next block.
     pub control: Receiver<Connection>,
     source: Option<Box<dyn Source + Send>>,
+    /// Where a replaced source goes to be dropped off the audio thread.
+    graveyard: Sender<Box<dyn Source + Send>>,
     planes: Vec<Vec<f32>>,
 }
 
 impl PlayPort {
-    pub fn new(channels: Range<usize>, control: Receiver<Connection>, commit: usize) -> Self {
+    pub fn new(
+        channels: Range<usize>,
+        control: Receiver<Connection>,
+        commit: usize,
+        graveyard: Sender<Box<dyn Source + Send>>,
+    ) -> Self {
         let planes = vec![vec![0.0; commit + 1]; channels.len()];
         Self {
             channels,
             control,
             source: None,
+            graveyard,
             planes,
         }
     }
@@ -187,7 +195,9 @@ pub fn read_ports(
     let end = head - config.delay as u64 + 1;
     for port in ports.iter_mut() {
         while let Ok(connection) = port.control.try_recv() {
-            port.source = connection;
+            if let Some(old) = std::mem::replace(&mut port.source, connection) {
+                let _ = port.graveyard.send(old);
+            }
         }
         let mut ok = false;
         if let Some(source) = port.source.as_mut() {
@@ -198,8 +208,10 @@ pub fn read_ports(
                 }
                 Err(SourceError::Gone) => {
                     metrics.source_misses.fetch_add(1, Relaxed);
-                    tracing::warn!("a receiver's flow is gone; playing silence");
-                    port.source = None;
+                    // no logging here; `source_misses` counts it
+                    if let Some(old) = port.source.take() {
+                        let _ = port.graveyard.send(old);
+                    }
                 }
             }
         }
@@ -298,7 +310,10 @@ mod tests {
         commit: usize,
     ) -> (Vec<PlayPort>, std::sync::mpsc::Sender<Connection>) {
         let (tx, rx) = channel();
-        (vec![PlayPort::new(0..channels, rx, commit)], tx)
+        (
+            vec![PlayPort::new(0..channels, rx, commit, channel().0)],
+            tx,
+        )
     }
 
     fn pop_frames(cons: &mut rtrb::Consumer<f32>, frames: usize, channels: usize) -> Vec<f32> {
@@ -361,7 +376,10 @@ mod tests {
     fn two_ports_play_on_their_own_channels() {
         let (tx1, rx1) = channel();
         let (tx2, rx2) = channel();
-        let mut ports = vec![PlayPort::new(0..1, rx1, 48), PlayPort::new(1..3, rx2, 48)];
+        let mut ports = vec![
+            PlayPort::new(0..1, rx1, 48, channel().0),
+            PlayPort::new(1..3, rx2, 48, channel().0),
+        ];
         let (prod, mut cons) = fifo(4096, 3);
         let mut player = BlockPlayer::new(prod, 4096, 3, 48, 96, 48);
         let config = PlayerConfig {

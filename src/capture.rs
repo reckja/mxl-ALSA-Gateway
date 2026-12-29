@@ -380,7 +380,6 @@ fn write_loop(
             }
             period.fill(0.0);
         }
-        metrics.fill_frames.store(have as u64, Relaxed);
         if crate::convert::encode_interleaved(card.format, &period, &mut raw).is_err() {
             continue;
         }

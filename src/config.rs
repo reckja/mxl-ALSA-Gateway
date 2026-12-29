@@ -215,10 +215,14 @@ impl Config {
     fn check(&self) -> Result<(), String> {
         // The servo reads the buffer after a block of up to COMMIT samples, and
         // the stretch needs one sample of lookahead.
-        let min_target = self.commit_samples + 2;
+        let min_target = (self.commit_samples + 2).max(if self.direction == Direction::Playback {
+            self.period_frames
+        } else {
+            0
+        });
         if self.fifo_target_samples() < min_target {
             return Err(format!(
-                "FIFO_TARGET_SAMPLES: {} is below COMMIT_SAMPLES + 2 ({min_target})",
+                "FIFO_TARGET_SAMPLES: {} is below the minimum {min_target} (COMMIT_SAMPLES + 2; playback also ALSA_PERIOD_FRAMES)",
                 self.fifo_target_samples()
             ));
         }

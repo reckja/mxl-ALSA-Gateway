@@ -67,6 +67,8 @@ measurement is listed here.
 - `S24_LE` (4 byte) cards fall back to `S16_LE`; set `ALSA_FORMAT` where needed.
 - The shutdown waits at most `SHUTDOWN_TIMEOUT_S` for the threads.
 - Playback: a flow that is replaced (new file) while connected is dropped (`Gone`) and only re-opened by the next activation; no automatic reconnect.
+- Playback: the read timeouts of several receivers add up within one block (no per-block time budget yet).
+- Playback card thread: a period taken from the FIFO is lost on EINTR; partial `writei` is not handled.
 - Playback: all receivers of an instance share one servo and one card clock; the delay is fixed.
 
 ## Open technical questions
