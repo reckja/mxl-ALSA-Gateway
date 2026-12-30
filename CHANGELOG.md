@@ -5,6 +5,8 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-30
+
 ### Changed
 - Default web port 8220 (8210 is taken on the platform).
 - Sender `master_enable` false removes the flow, true creates it again with the same id.
