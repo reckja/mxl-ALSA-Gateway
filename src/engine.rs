@@ -48,7 +48,8 @@ pub struct BlockMaker {
     target: usize,
     servo: DriftServo,
     primed: bool,
-    carry: Vec<f32>,
+    /// The last three samples of the last block's buffer (previous + two ahead), per channel.
+    carry: Vec<[f32; 3]>,
     src: Vec<Vec<f32>>,
     /// The block of the last `make`: one plane per device channel, `commit` samples.
     pub out: Vec<Vec<f32>>,
@@ -71,9 +72,9 @@ impl BlockMaker {
             target,
             servo,
             primed: false,
-            carry: vec![0.0; channels],
-            // carry + up to commit + 1 new frames
-            src: vec![vec![0.0; commit + 2]; channels],
+            carry: vec![[0.0; 3]; channels],
+            // 3 carried samples + up to commit + 1 new frames
+            src: vec![vec![0.0; commit + 4]; channels],
             out: vec![vec![0.0; commit]; channels],
         }
     }
@@ -121,7 +122,7 @@ impl BlockMaker {
                 return self.silence(Silence::Priming);
             }
             self.primed = true;
-            self.carry.fill(0.0);
+            self.carry.fill([0.0; 3]);
             self.servo.reset();
         }
         if self.servo.needs_resync(fill) {
@@ -139,19 +140,19 @@ impl BlockMaker {
             self.primed = false;
             return self.silence(Silence::Underrun);
         }
-        // Take `in_len` frames; src[c][0] is the carried sample of the last block.
+        // Take `in_len` frames; src[c][..3] are the carried samples of the last block.
         if let Ok(chunk) = self.fifo.read_chunk(in_len * self.channels) {
             let (a, b) = chunk.as_slices();
             for (i, sample) in a.iter().chain(b.iter()).enumerate() {
-                self.src[i % self.channels][1 + i / self.channels] = *sample;
+                self.src[i % self.channels][3 + i / self.channels] = *sample;
             }
             chunk.commit_all();
         }
         for c in 0..self.channels {
-            self.src[c][0] = self.carry[c];
-            // cannot fail: src has in_len + 1 samples and out has `commit`
-            let _ = stretch(&self.src[c][..=in_len], in_len, &mut self.out[c]);
-            self.carry[c] = self.src[c][in_len];
+            self.src[c][..3].copy_from_slice(&self.carry[c]);
+            // cannot fail: src has in_len + 3 samples and out has `commit`
+            let _ = stretch(&self.src[c][..in_len + 3], in_len, &mut self.out[c]);
+            self.carry[c].copy_from_slice(&self.src[c][in_len..in_len + 3]);
         }
         metrics.drift_ppb.store(self.drift_ppb(), Relaxed);
         Made::Audio

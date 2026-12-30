@@ -145,7 +145,7 @@ wake-up commits directly, MAY be measured later as an optimisation.
 2. The **player thread** runs on the same TAI grid as the capture writer. In the
    block that ends at index `h` it reads each connected flow at
    `[h - D - COMMIT_SAMPLES, h - D]` (`D` is `PLAYBACK_DELAY_SAMPLES`, or more for a source with big commit blocks, see
-   section 3; one extra sample is read for the interpolation). A read
+   section 3; one sample before and two after are read for the interpolation). A read
    waits at most a quarter of a block.
 3. The block is stretched by the drift servo (at most one sample, section 6;
    sign: a buffer that is too full gives one sample less) and put into the
@@ -194,8 +194,10 @@ fill of the elastic buffer at `FIFO_TARGET_SAMPLES` with a servo
 - A fractional accumulator turns the small demand into whole-sample corrections
   of at most one sample per commit block.
 - A block with correction 0 is copied bit for bit. A block with a correction is
-  stretched by linear interpolation (`src/resample.rs`), which keeps the signal
-  continuous across blocks.
+  stretched by cubic (Catmull-Rom) interpolation (`src/resample.rs`), which keeps the
+  signal continuous across blocks. The error of a sine over a corrected block is
+  4.7 % at 10 kHz and 19 % at 15 kHz (linear: 15 % and 33 %), below 1 % up to about
+  5 kHz. A corrected block comes about twice a second at 40 ppm.
 
 At 100 ppm the gateway corrects about 4.8 samples per second. A later version MAY
 prefer quiet blocks for the correction (the talktome bridge of the platform does
