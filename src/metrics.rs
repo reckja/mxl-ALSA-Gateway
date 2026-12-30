@@ -42,6 +42,8 @@ pub struct Metrics {
     pub drift_ppb: AtomicI64,
     /// The part of the latency that does not change, in frames (see `render`).
     pub latency_fixed_frames: AtomicU64,
+    /// Playback: the largest read delay of the connected sources, in frames (0 on capture).
+    pub read_delay_frames: AtomicU64,
 }
 
 impl Metrics {
@@ -175,8 +177,8 @@ impl Metrics {
         line(
             "latency_estimate_frames",
             "gauge",
-            "Estimated delay between the card and the MXL index in frames at 48 kHz: capture is one card period plus the buffer fill, playback the read delay plus the buffer fill plus the ALSA buffer. Not measured; USB and converter delays are not included",
-            g(&self.latency_fixed_frames) + g(&self.fill_frames),
+            "Estimated delay between the card and the MXL index in frames at 48 kHz: capture is one card period plus the buffer fill, playback the largest read delay of the connected sources plus the buffer fill plus the ALSA buffer. Not measured; USB and converter delays are not included",
+            g(&self.latency_fixed_frames) + g(&self.read_delay_frames) + g(&self.fill_frames),
         );
         line(
             "resyncs_total",
@@ -261,7 +263,8 @@ mod tests {
         let m = Metrics::default();
         m.xruns.store(3, Relaxed);
         m.underruns.store(2, Relaxed);
-        m.latency_fixed_frames.store(96, Relaxed);
+        m.latency_fixed_frames.store(48, Relaxed);
+        m.read_delay_frames.store(48, Relaxed);
         m.fill_frames.store(48, Relaxed);
         let text = m.render();
         assert!(text.contains("mxl_alsa_gateway_errors_total{cause=\"xrun\"} 3"));

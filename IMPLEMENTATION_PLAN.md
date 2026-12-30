@@ -32,7 +32,7 @@
 | D15 | Servo: at most one sample per block; a fill more than 4 blocks from the target asks for a resync (drop or pad, then `reset`). | With `COMMIT_SAMPLES` 4800 the correction is only about 200 ppm; keep commits small. |
 | D16 | Playback reads `PLAYBACK_DELAY_SAMPLES` (default 480) behind the clock, raised per source to 2 x its commit hint + 48; no adaptive delay like the mixer. | Simple and predictable; sources on other hosts may need a larger setting. |
 | D17 | Playback opens a flow in a short-lived thread (retry every 500 ms) so IS-05 never waits for media. | Matches the `mxl-nmos` activation contract. |
-| D18 | Receivers carry no channel-count constraint set; a flow with the wrong channel count is refused at open (logged once). | The designer connects only equal channel counts anyway. |
+| D18 | Receivers announce their channel count as a BCP-004-01 constraint; a flow with the wrong channel count is still refused at open (logged once). Senders use `fixed_sender_ids()` (mxl-nmos 0.1.3): foreign ids give 400 at staging. | The designer connects only equal channel counts; the constraint makes it visible to other controllers. |
 
 ## Platform contract V1 to V14
 

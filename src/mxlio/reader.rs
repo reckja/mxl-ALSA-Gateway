@@ -15,6 +15,8 @@ pub struct MxlSource {
     channels: usize,
     timeout: Duration,
     hint: usize,
+    /// What the flow keeps for readers: half its ring.
+    span: usize,
 }
 
 impl MxlSource {
@@ -47,10 +49,9 @@ impl MxlSource {
                 rate.numerator, rate.denominator
             ));
         }
-        let have = info
-            .continuous()
-            .map_err(|e| format!("flow {flow}: {e}"))?
-            .channelCount as usize;
+        let continuous = info.continuous().map_err(|e| format!("flow {flow}: {e}"))?;
+        let have = continuous.channelCount as usize;
+        let span = continuous.bufferLength as usize / 2;
         if have != channels {
             return Err(format!(
                 "flow {flow} has {have} channels, the receiver {channels}"
@@ -61,6 +62,7 @@ impl MxlSource {
             channels,
             timeout,
             hint: info.common().max_commit_batch_size_hint() as usize,
+            span,
         })
     }
 }
@@ -70,6 +72,10 @@ impl Source for MxlSource {
         // the sender commits in blocks of `hint`: a block is complete up to one block late;
         // twice that, plus a block of our own, covers the jitter on the same host
         self.hint * 2 + 48
+    }
+
+    fn readable_span(&self) -> usize {
+        self.span
     }
 
     fn read(&mut self, end: u64, count: usize, planes: &mut [Vec<f32>]) -> Result<(), SourceError> {

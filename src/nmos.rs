@@ -84,31 +84,21 @@ pub struct Hub {
     pub own: PathBuf,
 }
 
-/// The flow of a capture sender: `master_enable` switches it, and only its own ids are
-/// accepted in an activation.
+/// The flow of a capture sender: `master_enable` switches it. Foreign ids are refused
+/// by mxl-nmos itself (`fixed_sender_ids`), already when staging.
 #[derive(Clone)]
 pub struct Gate {
     pub enabled: Arc<AtomicBool>,
-    pub flow: Uuid,
-    pub domain: Uuid,
 }
 
 const RETRY: Duration = Duration::from_millis(500);
 
 impl Hub {
-    /// Apply an activation of a sender: only its own flow and domain id are accepted
-    /// (none counts as its own), then `master_enable` switches the flow.
+    /// Apply an activation of a sender: `master_enable` switches the flow.
     pub fn activate_sender(&self, activation: &Activation) -> Result<(), Rejected> {
         let Some(gate) = self.gates.get(&activation.key) else {
             return Ok(());
         };
-        if activation.mxl_flow_id.is_some_and(|id| id != gate.flow)
-            || activation.mxl_domain_id.is_some_and(|id| id != gate.domain)
-        {
-            return Err(Rejected(
-                "not the id of this sender's flow or domain".into(),
-            ));
-        }
         gate.enabled.store(activation.master_enable, Relaxed);
         Ok(())
     }
@@ -238,6 +228,7 @@ pub fn create_node(config: &Config, hub: Option<Arc<Hub>>) -> Result<Node, Strin
             }
         })
     })
+    .fixed_sender_ids()
     .domains(move || {
         domain::scan(&scan, &own)
             .into_iter()
@@ -400,8 +391,6 @@ mod tests {
                 port_key(&ports[0].label),
                 Gate {
                     enabled: gate.clone(),
-                    flow: mxl_flow_id(&config.nmos_seed, &ports[0].label, 2),
-                    domain: config.output_domain_id,
                 },
             )]),
             scan_path: PathBuf::from("/nonexistent"),
@@ -431,15 +420,13 @@ mod tests {
             http(addr, "PATCH", &staged, &patch(true, "\"auto\"", "\"auto\"")).await;
         assert_eq!(status, 200, "{body}");
         assert!(gate.load(Relaxed), "master_enable true switches it on");
-        // An activation with ids that are not this sender's is refused and changes nothing.
-        // The status is 500 for a foreign flow id (the library maps a refusal of the
-        // application to it) and 400 for a foreign domain id; staging or scheduling such
-        // ids is accepted by mxl-nmos 0.1.1 and only fails at the activation.
+        // Ids that are not this sender's are refused with 400 already when staging
+        // (mxl-nmos 0.1.3, `fixed_sender_ids`), also when scheduled, and change nothing.
         let foreign = format!("\"{}\"", Uuid::from_u128(7));
         let (status, _) = http(addr, "PATCH", &staged, &patch(false, "null", &foreign)).await;
-        assert!(status >= 400, "foreign flow: {status}");
+        assert_eq!(status, 400, "foreign flow");
         let (status, _) = http(addr, "PATCH", &staged, &patch(false, &foreign, "null")).await;
-        assert!(status >= 400, "foreign domain: {status}");
+        assert_eq!(status, 400, "foreign domain");
         assert!(gate.load(Relaxed), "a refused activation switches nothing");
         let bulk = format!(
             "[{{\"id\":\"{id}\",\"params\":{}}}]",

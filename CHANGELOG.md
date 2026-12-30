@@ -5,8 +5,20 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+### Changed
+- mxl-nmos 0.1.3 with `fixed_sender_ids()`: foreign flow or domain ids of a sender are refused with
+  400 already when staging (also scheduled and in bulk). After a restart a sender keeps its
+  `master_enable`, also when the flow id changed (channel count, output domain).
+- `GATEWAY_CPU_PINNING` is **off by default** and refuses a value other than on/off. Switch it on
+  where the container has CPUs of its own.
+- Playback: the read delay is limited to what the flow keeps for readers (half its ring) and a
+  warning says so once per connection; before, a larger delay opened the flow again every second.
+- `latency_estimate_frames` on playback uses the delay of the connected sources.
+
+## [0.1.2] - 2026-12-30
+
 ### Added
-- CPU pinning (`GATEWAY_CPU_PINNING`, on by default): card, writer and player threads get their own
+- CPU pinning (`GATEWAY_CPU_PINNING`, on by default in 0.1.2, off from the next version): card, writer and player threads get their own
   CPUs of the container's mask, everything else the rest. Logged at the start.
 - Metrics `latency_estimate_frames` (fixed part plus current FIFO fill, without USB and converter
   delays) and `errors_total{cause=...}`.
@@ -16,14 +28,6 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 ### Changed
 - Playback resampler is cubic (Catmull-Rom) instead of linear; the error at 10 kHz drops from
   about 15 % to 4.7 %, below 5 kHz it stays under 1 %.
-
-### Known limit
-- mxl-nmos 0.1.1 accepts foreign ids when staging or scheduling (200/202); the gateway refuses at
-  the activation (HTTP 500 for a flow, 400 for a domain). A refusal at staging needs a change there.
-
-## [0.1.2] - 2026-12-30
-
-### Changed
 - Default web port 8220 (8210 is taken on the platform).
 - Sender `master_enable` false removes the flow, true creates it again with the same id.
 - Playback: default delay 480 samples, raised per source to twice its commit hint plus 48; a flow

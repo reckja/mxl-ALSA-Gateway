@@ -37,6 +37,12 @@ pub trait Source {
     fn required_delay(&self) -> usize {
         0
     }
+
+    /// The most that can be read behind the head (in samples): what the flow keeps for
+    /// readers. `usize::MAX`: no limit.
+    fn readable_span(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// A change of the connection of a receiver: a new source, or none.
@@ -215,7 +221,16 @@ pub fn read_ports(
         while let Ok(connection) = port.control.try_recv() {
             if let Some(source) = &connection {
                 // a source with big blocks needs a bigger delay (and a remote one more still)
-                port.delay = config.delay.max(source.required_delay());
+                let wanted = config.delay.max(source.required_delay());
+                // the block and the interpolation margin must lie inside what the flow keeps
+                let most = source.readable_span().saturating_sub(config.commit + 3);
+                port.delay = wanted.min(most);
+                if port.delay < wanted {
+                    tracing::warn!(
+                        "receiver on channels {:?}: the flow keeps only {} samples for readers; the delay is {} instead of {wanted}",
+                        port.channels, source.readable_span(), port.delay
+                    );
+                }
             }
             port.misses_in_a_row = 0;
             if let Some(old) = std::mem::replace(&mut port.source, connection) {
@@ -264,6 +279,13 @@ pub fn read_ports(
     }
     let connected = ports.iter().filter(|p| p.connected()).count();
     metrics.sources_connected.store(connected as u64, Relaxed);
+    let delay = ports
+        .iter()
+        .filter(|p| p.connected())
+        .map(|p| p.delay)
+        .max()
+        .unwrap_or(config.delay);
+    metrics.read_delay_frames.store(delay as u64, Relaxed);
 }
 
 /// The playback loop. Returns when `stop` is set.
@@ -367,6 +389,35 @@ mod tests {
         let v: Vec<f32> = a.iter().chain(b).copied().collect();
         chunk.commit_all();
         v
+    }
+
+    #[test]
+    fn the_delay_stays_inside_what_the_flow_keeps() {
+        struct Short;
+        impl Source for Short {
+            fn read(&mut self, _: u64, _: usize, p: &mut [Vec<f32>]) -> Result<(), SourceError> {
+                p.iter_mut().for_each(|v| v.fill(0.0));
+                Ok(())
+            }
+            fn required_delay(&self) -> usize {
+                2880
+            }
+            fn readable_span(&self) -> usize {
+                1000
+            }
+        }
+        let (mut ports, tx) = setup(1, 48);
+        let (prod, _cons) = fifo(4096, 1);
+        let mut player = BlockPlayer::new(prod, 4096, 1, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 480,
+        };
+        let m = Metrics::default();
+        tx.send(Some(Box::new(Short))).unwrap();
+        read_ports(&mut ports, &mut player, 100_000, &config, &m);
+        assert_eq!(ports[0].delay, 1000 - 48 - 3);
+        assert_eq!(m.read_delay_frames.load(Relaxed), 949);
     }
 
     #[test]
