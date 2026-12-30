@@ -23,7 +23,7 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 - Metrics `latency_estimate_frames` (fixed part plus current FIFO fill, without USB and converter
   delays) and `errors_total{cause=...}`.
 - Receivers announce their channel count as a BCP-004-01 constraint.
-- Senders refuse an activation with a flow or domain id that is not their own (at staging with mxl-nmos 0.1.3).
+- Senders refuse an activation with a flow or domain id that is not their own.
 
 ### Changed
 - Playback resampler is cubic (Catmull-Rom) instead of linear; the error at 10 kHz drops from
