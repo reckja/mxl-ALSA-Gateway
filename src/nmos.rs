@@ -71,22 +71,48 @@ impl HubPort {
 /// What the IS-05 activations of the receivers act on: the playback thread's
 /// control channels and what is needed to open a flow.
 pub struct Hub {
-    pub api: Api,
+    pub api: Option<Api>,
     pub stop: Arc<AtomicBool>,
     /// How long one read of a flow may wait.
     pub read_timeout: Duration,
     /// Receiver key to port (playback).
     pub ports: HashMap<String, Arc<HubPort>>,
-    /// Sender key to the switch of its flow (capture): `master_enable` of the sender.
-    pub gates: HashMap<String, Arc<AtomicBool>>,
+    /// Sender key to its flow (capture): the switch and the ids it may be activated with.
+    pub gates: HashMap<String, Gate>,
     /// Where the domains are looked up when only their id is known (after a restore).
     pub scan_path: PathBuf,
     pub own: PathBuf,
 }
 
+/// The flow of a capture sender: `master_enable` switches it, and only its own ids are
+/// accepted in an activation.
+#[derive(Clone)]
+pub struct Gate {
+    pub enabled: Arc<AtomicBool>,
+    pub flow: Uuid,
+    pub domain: Uuid,
+}
+
 const RETRY: Duration = Duration::from_millis(500);
 
 impl Hub {
+    /// Apply an activation of a sender: only its own flow and domain id are accepted
+    /// (none counts as its own), then `master_enable` switches the flow.
+    pub fn activate_sender(&self, activation: &Activation) -> Result<(), Rejected> {
+        let Some(gate) = self.gates.get(&activation.key) else {
+            return Ok(());
+        };
+        if activation.mxl_flow_id.is_some_and(|id| id != gate.flow)
+            || activation.mxl_domain_id.is_some_and(|id| id != gate.domain)
+        {
+            return Err(Rejected(
+                "not the id of this sender's flow or domain".into(),
+            ));
+        }
+        gate.enabled.store(activation.master_enable, Relaxed);
+        Ok(())
+    }
+
     /// Apply an activation of a receiver. Never waits for the flow: a flow that does
     /// not exist yet (or a domain that is not there yet, after a restore) is opened by
     /// a short-lived thread as soon as it appears.
@@ -146,15 +172,16 @@ impl Hub {
                             .find(|d| d.id == id)
                             .map(|d| d.path)
                     });
-                    let opened = match path {
-                        Some(path) => MxlSource::open(
-                            hub.api.clone(),
+                    let opened = match (path, &hub.api) {
+                        (Some(path), Some(api)) => MxlSource::open(
+                            api.clone(),
                             &path,
                             flow,
                             port.channels,
                             hub.read_timeout,
                         ),
-                        None => Err("domain not found yet".to_string()),
+                        (Some(_), None) => Err("no MXL library".to_string()),
+                        (None, _) => Err("domain not found yet".to_string()),
                     };
                     match opened {
                         Ok(source) => break source,
@@ -206,12 +233,7 @@ pub fn create_node(config: &Config, hub: Option<Arc<Hub>>) -> Result<Node, Strin
             );
             match (&hub, activation.role) {
                 (Some(hub), Role::Receiver) => hub.activate(&activation),
-                (Some(hub), Role::Sender) => {
-                    if let Some(gate) = hub.gates.get(&activation.key) {
-                        gate.store(activation.master_enable, Relaxed);
-                    }
-                    Ok(())
-                }
+                (Some(hub), Role::Sender) => hub.activate_sender(&activation),
                 _ => Ok(()),
             }
         })
@@ -291,6 +313,10 @@ pub fn insert_input(node: &Node, config: &Config, port: &Port) -> Result<(), Str
         vec![media_types::AUDIO_FLOAT32.to_string()],
     );
     receiver.label = port.label.clone();
+    // the controller sees at once which senders fit (BCP-004-01)
+    receiver.caps.constraint_sets = vec![serde_json::json!({
+        "urn:x-nmos:cap:format:channel_count": {"enum": [port.channels]}
+    })];
     receiver.description = format!("{} channel(s) to {}", port.channels, config.alsa_device);
     add_group_hint(&mut receiver.tags, &config.nmos_label, &port.label);
     node.insert_receiver(receiver)
@@ -331,6 +357,103 @@ mod tests {
         assert_eq!(senders.len(), 2);
         let text = serde_json::to_string(&resources).unwrap();
         assert!(text.contains("Capture 2"));
+    }
+
+    /// One HTTP request to the node, without a client library.
+    async fn http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response).to_string();
+        let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (
+            status,
+            text.split_once("\r\n\r\n")
+                .map(|x| x.1)
+                .unwrap_or("")
+                .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_sender_follows_master_enable_and_checks_its_ids() {
+        let config = config();
+        let ports = crate::groups::ports(config.direction, &config.groups);
+        let gate: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
+        let hub = Arc::new(Hub {
+            api: None,
+            stop: Arc::default(),
+            read_timeout: Duration::from_millis(1),
+            ports: HashMap::new(),
+            gates: HashMap::from([(
+                port_key(&ports[0].label),
+                Gate {
+                    enabled: gate.clone(),
+                    flow: mxl_flow_id(&config.nmos_seed, &ports[0].label, 2),
+                    domain: config.output_domain_id,
+                },
+            )]),
+            scan_path: PathBuf::from("/nonexistent"),
+            own: PathBuf::from("/nonexistent/own"),
+        });
+        let node = create_node(&config, Some(hub)).unwrap();
+        let ids = output_ids(&node, &config.nmos_seed, &ports[0]);
+        insert_output(&node, &config, &ports[0], &ids).unwrap();
+        let server = node.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(server.run());
+        let id = node.resource_id(ResourceType::Sender, &ids.key);
+        let staged = format!("/x-nmos/connection/v1.2/single/senders/{id}/staged");
+        let patch = |enable: bool, domain: &str, flow: &str| {
+            format!(
+                "{{\"master_enable\":{enable},\"activation\":{{\"mode\":\"activate_immediate\"}},\"transport_params\":[{{\"mxl_domain_id\":{domain},\"mxl_flow_id\":{flow}}}]}}"
+            )
+        };
+        // null counts as auto, and master_enable switches the flow
+        let (status, body) = http(addr, "PATCH", &staged, &patch(false, "null", "null")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            !gate.load(Relaxed),
+            "master_enable false switches the flow off"
+        );
+        let (status, body) =
+            http(addr, "PATCH", &staged, &patch(true, "\"auto\"", "\"auto\"")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(gate.load(Relaxed), "master_enable true switches it on");
+        // An activation with ids that are not this sender's is refused and changes nothing.
+        // The status is 500 for a foreign flow id (the library maps a refusal of the
+        // application to it) and 400 for a foreign domain id; staging or scheduling such
+        // ids is accepted by mxl-nmos 0.1.1 and only fails at the activation.
+        let foreign = format!("\"{}\"", Uuid::from_u128(7));
+        let (status, _) = http(addr, "PATCH", &staged, &patch(false, "null", &foreign)).await;
+        assert!(status >= 400, "foreign flow: {status}");
+        let (status, _) = http(addr, "PATCH", &staged, &patch(false, &foreign, "null")).await;
+        assert!(status >= 400, "foreign domain: {status}");
+        assert!(gate.load(Relaxed), "a refused activation switches nothing");
+        let bulk = format!(
+            "[{{\"id\":\"{id}\",\"params\":{}}}]",
+            patch(false, "null", &foreign)
+        );
+        let (status, body) =
+            http(addr, "POST", "/x-nmos/connection/v1.2/bulk/senders", &bulk).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            !body.contains("\"code\":200"),
+            "bulk refuses it too: {body}"
+        );
+        assert!(gate.load(Relaxed));
+        node.shutdown(Duration::from_millis(100)).await;
     }
 
     #[tokio::test]

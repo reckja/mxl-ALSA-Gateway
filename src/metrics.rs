@@ -40,6 +40,8 @@ pub struct Metrics {
     pub fill_frames: AtomicU64,
     /// Learned drift of the card against the platform clock, parts per billion.
     pub drift_ppb: AtomicI64,
+    /// The part of the latency that does not change, in frames (see `render`).
+    pub latency_fixed_frames: AtomicU64,
 }
 
 impl Metrics {
@@ -84,6 +86,24 @@ impl Metrics {
             "# HELP mxl_alsa_gateway_build_info Version of the gateway\n# TYPE mxl_alsa_gateway_build_info gauge\nmxl_alsa_gateway_build_info{{version=\"{}\"}} 1\n",
             env!("CARGO_PKG_VERSION")
         ));
+        let causes: [(&str, &AtomicU64); 9] = [
+            ("xrun", &self.xruns),
+            ("underrun", &self.underruns),
+            ("overrun", &self.overruns),
+            ("late_block", &self.late_blocks),
+            ("resync", &self.resyncs),
+            ("clock_jump", &self.clock_jumps),
+            ("device_loss", &self.device_losses),
+            ("write_error", &self.write_errors),
+            ("source_miss", &self.source_misses),
+        ];
+        out.push_str("# HELP mxl_alsa_gateway_errors_total Problems by cause\n# TYPE mxl_alsa_gateway_errors_total counter\n");
+        for (cause, counter) in causes {
+            out.push_str(&format!(
+                "mxl_alsa_gateway_errors_total{{cause=\"{cause}\"}} {}\n",
+                counter.load(Relaxed)
+            ));
+        }
         let mut line = |name: &str, kind: &str, help: &str, value: i64| {
             out.push_str(&format!(
                 "# HELP mxl_alsa_gateway_{name} {help}\n# TYPE mxl_alsa_gateway_{name} {kind}\nmxl_alsa_gateway_{name} {value}\n"
@@ -152,6 +172,12 @@ impl Metrics {
             g(&self.overruns),
         );
         line("xruns_total", "counter", "ALSA xruns", g(&self.xruns));
+        line(
+            "latency_estimate_frames",
+            "gauge",
+            "Estimated delay between the card and the MXL index in frames at 48 kHz: capture is one card period plus the buffer fill, playback the read delay plus the buffer fill plus the ALSA buffer. Not measured; USB and converter delays are not included",
+            g(&self.latency_fixed_frames) + g(&self.fill_frames),
+        );
         line(
             "resyncs_total",
             "counter",
@@ -228,6 +254,20 @@ mod tests {
         m.last_block_ns.store(10_000_000_000, Relaxed);
         assert!(m.liveness(11_000_000_000).0);
         assert!(!m.liveness(21_000_000_000).0);
+    }
+
+    #[test]
+    fn errors_by_cause_and_the_latency_estimate_are_reported() {
+        let m = Metrics::default();
+        m.xruns.store(3, Relaxed);
+        m.underruns.store(2, Relaxed);
+        m.latency_fixed_frames.store(96, Relaxed);
+        m.fill_frames.store(48, Relaxed);
+        let text = m.render();
+        assert!(text.contains("mxl_alsa_gateway_errors_total{cause=\"xrun\"} 3"));
+        assert!(text.contains("mxl_alsa_gateway_errors_total{cause=\"underrun\"} 2"));
+        assert!(text.contains("mxl_alsa_gateway_latency_estimate_frames 144"));
+        assert!(text.contains("mxl_alsa_gateway_build_info{version="));
     }
 
     #[test]

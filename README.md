@@ -50,6 +50,7 @@ important ones:
 | `ALSA_PERIOD_FRAMES` | ALSA period size (default 48) |
 | `PLAYBACK_DELAY_SAMPLES` | playback: how far behind the clock the flows are read (default 480, raised per source to its commit size) |
 | `GATEWAY_RT_PRIORITY` | real-time priority 1 to 49 (default off) |
+| `GATEWAY_CPU_PINNING` | audio threads on their own CPUs (default on; `off` disables) |
 
 Example:
 

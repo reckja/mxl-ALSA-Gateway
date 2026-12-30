@@ -67,7 +67,7 @@ impl PlayPort {
         graveyard: Sender<Box<dyn Source + Send>>,
         reconnect: Arc<AtomicBool>,
     ) -> Self {
-        let planes = vec![vec![0.0; commit + 1]; channels.len()];
+        let planes = vec![vec![0.0; commit + 3]; channels.len()];
         Self {
             channels,
             control,
@@ -95,8 +95,8 @@ pub struct BlockPlayer {
     commit: usize,
     target: usize,
     servo: DriftServo,
-    /// The input block: one plane per device channel, `commit + 1` samples (the
-    /// last one is the first sample of the next block, for the interpolation).
+    /// The input block: one plane per device channel, `commit + 3` samples: the sample
+    /// before the block, the block, and two after it (for the interpolation).
     pub input: Vec<Vec<f32>>,
     out: Vec<f32>,
     interleaved: Vec<f32>,
@@ -130,7 +130,7 @@ impl BlockPlayer {
             commit,
             target,
             servo,
-            input: vec![vec![0.0; commit + 1]; channels],
+            input: vec![vec![0.0; commit + 3]; channels],
             out: vec![0.0; commit + 1],
             interleaved: vec![0.0; (commit + 1) * channels],
         }
@@ -166,9 +166,9 @@ impl BlockPlayer {
         let adj = self.servo.update(fill);
         let out_len = (self.commit as i64 - i64::from(adj)).max(1) as usize;
         for c in 0..self.channels {
-            // cannot fail: input has commit + 1 samples and out has at least out_len
+            // cannot fail: input has commit + 3 samples and out has at least out_len
             let _ = stretch(
-                &self.input[c][..=self.commit],
+                &self.input[c][..self.commit + 3],
                 self.commit,
                 &mut self.out[..out_len],
             );
@@ -210,7 +210,7 @@ pub fn read_ports(
     config: &PlayerConfig,
     metrics: &Metrics,
 ) {
-    let count = config.commit + 1;
+    let count = config.commit + 3;
     for port in ports.iter_mut() {
         while let Ok(connection) = port.control.try_recv() {
             if let Some(source) = &connection {
@@ -222,8 +222,9 @@ pub fn read_ports(
                 let _ = port.graveyard.send(old);
             }
         }
-        // the block [head - delay - commit, head - delay), plus one sample of lookahead
-        let end = head - port.delay as u64 + 1;
+        // the block [head - delay - commit, head - delay), plus one sample before it and
+        // two after it for the interpolation
+        let end = head - port.delay as u64 + 2;
         let mut ok = false;
         let mut drop_source = false;
         if let Some(source) = port.source.as_mut() {
@@ -477,7 +478,8 @@ mod tests {
         let m = Metrics::default();
         tx.send(Some(Box::new(Big))).unwrap();
         read_ports(&mut ports, &mut player, 10_000, &config, &m);
-        assert_eq!(player.input[0][0], (10_000 - 2000 - 48) as f32);
+        // plane[0] is the sample before the block
+        assert_eq!(player.input[0][0], (10_000 - 2000 - 48 - 1) as f32);
     }
 
     #[test]
