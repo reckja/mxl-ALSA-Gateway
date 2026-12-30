@@ -40,7 +40,14 @@ between channels, control of the preamps (gain, phantom power), AES67, MIDI.
   production designer connects only audio ports with the same channel count, so
   the groups MUST follow from the settings alone.
 - The instance owns its output domain (`MXL_OUTPUT_DOMAIN_DIR`) and never writes
-  into a foreign domain.
+  into a foreign domain: when the directory holds another domain id than
+  `MXL_OUTPUT_DOMAIN_ID`, the start fails with exit code 78 and writes nothing.
+  The flow id contains the channel count, and flows that a crashed instance left
+  behind are removed at the start (libmxl garbage collection), so a changed
+  `CHANNEL_GROUPS` or `COMMIT_SAMPLES` does not keep the pod restarting.
+- A sender follows its `master_enable` (BCP-007-03): while it is false the flow is
+  removed, with true it is created again with the same id. The state is kept
+  with the other connections and survives a restart.
 
 ## 3. Settings
 
@@ -61,9 +68,9 @@ a restart.
 | `COMMIT_SAMPLES` | `48` | Samples per MXL commit, also `maxCommitBatchSizeHint` and `maxSyncBatchSizeHint` (1 to 4800). 48 samples are 1 ms. |
 | `CHANNEL_GROUPS` | all channels in one group | Channel count of each flow, for example `2,2,4`. Each group has 1 to 64 channels; the sum MUST NOT exceed `ALSA_CHANNELS`. More than 64 channels need this setting. |
 | `FIFO_TARGET_SAMPLES` | `COMMIT_SAMPLES + ALSA_PERIOD_FRAMES` | Target fill of the elastic buffer (section 6). |
-| `PLAYBACK_DELAY_SAMPLES` | 3 x `COMMIT_SAMPLES` | Playback only: how far behind the TAI clock the flows are read (`COMMIT_SAMPLES` to 48000). It must cover the commit delay of the sender. |
+| `PLAYBACK_DELAY_SAMPLES` | `480` (10 ms) | Playback only: the least delay behind the TAI clock at which the flows are read (`COMMIT_SAMPLES` to 48000). Per source it is raised to twice its `maxCommitBatchSizeHint` plus 48 samples. A source on another host may need more. |
 | `STATE_DIR` | `/config` | The only directory the gateway writes besides its MXL domain. |
-| `WEB_PORT` | `8210` | Port of `/livez`, `/readyz` and `/metrics`. **Proposal (D2).** |
+| `WEB_PORT` | `8220` | Port of `/livez`, `/readyz` and `/metrics`. **Proposal (D2).** |
 | `NMOS_PORT` | `3362` | Port of the NMOS node (the NMOS WebSocket uses `NMOS_PORT + 1`). **Proposal (D2).** |
 | `NMOS_SEED` | value of `ALSA_DEVICE` | Seed of all NMOS ids (UUIDv5). Set it explicitly when the ALSA name can change. |
 | `NMOS_LABEL` | `ALSA Gateway` | Label of the NMOS node. |
@@ -137,14 +144,15 @@ wake-up commits directly, MAY be measured later as an optimisation.
    and restored at start (section 7).
 2. The **player thread** runs on the same TAI grid as the capture writer. In the
    block that ends at index `h` it reads each connected flow at
-   `[h - D - COMMIT_SAMPLES, h - D]` (`D` is `PLAYBACK_DELAY_SAMPLES`, default
-   3 x `COMMIT_SAMPLES`; one extra sample is read for the interpolation). A read
+   `[h - D - COMMIT_SAMPLES, h - D]` (`D` is `PLAYBACK_DELAY_SAMPLES`, or more for a source with big commit blocks, see
+   section 3; one extra sample is read for the interpolation). A read
    waits at most a quarter of a block.
 3. The block is stretched by the drift servo (at most one sample, section 6;
    sign: a buffer that is too full gives one sample less) and put into the
    elastic buffer. A receiver without a flow, or a block that is missing or late,
-   is played as silence (`source_misses`). A flow that disappears is dropped and
-   played as silence until the next activation.
+   is played as silence (`source_misses`). A flow that disappears, or stays silent for a second (a sender that restarted creates its flow anew), is dropped and opened again by itself;
+   until then it is
+   played as silence in the meantime.
 4. The **card thread** waits until the buffer holds `FIFO_TARGET_SAMPLES`, then
    hands the card one period at a time. While priming, and after an underrun, it
    plays silence. When the card is lost the player drops its blocks (the buffer
@@ -220,10 +228,11 @@ at start (exit code 78). No resampling to other rates is done.
 
 ## 8. Health and metrics
 
-- `/livez`: the process and the audio threads live. Never depends on the registry.
-- `/readyz`: 200 when the output flows exist and, with a registry configured, the
-  node is registered. The details name the card state and whether the time is
-  trustworthy.
+- `/livez`: the process and the audio thread live (503 after 10 s without a block, naming the thread). Never depends on the registry.
+- `/readyz`: 200 when the API is up, the flows exist and, with a registry
+  configured, the registry was reached once. The card, the clock and the current
+  registration are in the text and in the metrics only: a missing card or a
+  registry outage must not take the pod's web access away.
 - `/metrics`: Prometheus text on `WEB_PORT`, prefix `mxl_alsa_gateway_`
   (**Proposal, D4**). At least: state, buffer fill, late blocks, xruns, errors by
   cause, learned drift in ppm, corrections, real-time on/off, time trusted.

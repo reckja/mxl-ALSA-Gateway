@@ -14,6 +14,7 @@ pub struct MxlSource {
     reader: mxl::SamplesReader,
     channels: usize,
     timeout: Duration,
+    hint: usize,
 }
 
 impl MxlSource {
@@ -59,11 +60,18 @@ impl MxlSource {
             reader,
             channels,
             timeout,
+            hint: info.common().max_commit_batch_size_hint() as usize,
         })
     }
 }
 
 impl Source for MxlSource {
+    fn required_delay(&self) -> usize {
+        // the sender commits in blocks of `hint`: a block is complete up to one block late;
+        // twice that, plus a block of our own, covers the jitter on the same host
+        self.hint * 2 + 48
+    }
+
     fn read(&mut self, end: u64, count: usize, planes: &mut [Vec<f32>]) -> Result<(), SourceError> {
         if planes.len() != self.channels {
             return Err(SourceError::Gone);

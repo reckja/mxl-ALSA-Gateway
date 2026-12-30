@@ -5,6 +5,18 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+### Changed
+- Default web port 8220 (8210 is taken on the platform).
+- Sender `master_enable` false removes the flow, true creates it again with the same id.
+- Playback: default delay 480 samples, raised per source to twice its commit hint plus 48; a flow
+  that is gone or silent for a second is opened again by itself.
+- `/readyz` is 200 once the flows exist and the registry was reached once; card, clock and current
+  registration only in the text and metrics. `/livez` allows 10 s and names the thread.
+- The flow id contains the channel count (**the ids of existing flows change**); flows left behind by
+  a crash are removed at the start.
+- A foreign output domain stops the start with exit 78 and nothing is written.
+- Metrics `build_info` and `rt_active`.
+
 ## [0.1.1] - 2026-12-29
 
 First release with capture, NMOS and playback (the tag v0.1.0 was set before the version was

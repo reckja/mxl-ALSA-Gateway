@@ -17,7 +17,7 @@ use crate::groups::{self, Direction};
 /// The MXL revision the gateway is built against (platform pin).
 pub const MXL_REVISION: &str = "218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7";
 /// Default of `WEB_PORT`. Proposed, to be confirmed by the owner.
-pub const DEFAULT_WEB_PORT: u16 = 8210;
+pub const DEFAULT_WEB_PORT: u16 = 8220;
 /// Default of `NMOS_PORT`. Proposed, to be confirmed by the owner.
 pub const DEFAULT_NMOS_PORT: u16 = 3362;
 /// Default commit size in samples: 1 ms.
@@ -147,7 +147,7 @@ impl Config {
         };
         let playback_delay = number(
             "PLAYBACK_DELAY_SAMPLES",
-            u64::from(commit_samples) * 3,
+            480,
             u64::from(commit_samples),
             48_000,
         )? as u32;
