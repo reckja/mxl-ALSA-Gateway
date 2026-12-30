@@ -8,7 +8,10 @@ use mxl_alsa_gateway::config::{Config, MXL_REVISION};
 use mxl_alsa_gateway::engine::{fifo, run_writer, BlockMaker, Port, WriterConfig};
 use mxl_alsa_gateway::groups::{ports, Direction};
 use mxl_alsa_gateway::metrics::Metrics;
-use mxl_alsa_gateway::mxlio::{self, audio_flow_def, domain, writer::WriterInstance};
+use mxl_alsa_gateway::mxlio::{
+    self, audio_flow_def, domain,
+    writer::{SwitchedWriter, WriterInstance},
+};
 use mxl_alsa_gateway::nmos;
 use mxl_alsa_gateway::player::{run_player, BlockPlayer, PlayPort, PlayerConfig};
 use mxl_alsa_gateway::state;
@@ -132,6 +135,17 @@ fn run() -> Result<u8, (u8, String)> {
             config.history_ns,
         )
         .map_err(|e| (EXIT_UNAVAILABLE, format!("output domain: {e}")))?;
+        if out.foreign {
+            return Err((
+                EXIT_CONFIG,
+                format!(
+                    "{} already is the domain {}, not MXL_OUTPUT_DOMAIN_ID {}; nothing was written",
+                    config.output_domain_dir.display(),
+                    out.id,
+                    config.output_domain_id
+                ),
+            ));
+        }
         tracing::info!(
             "output domain {} at {}",
             out.id,
@@ -166,21 +180,26 @@ fn run() -> Result<u8, (u8, String)> {
     let (graveyard, dead) =
         std::sync::mpsc::channel::<Box<dyn mxl_alsa_gateway::player::Source + Send>>();
     std::thread::spawn(move || while dead.recv().is_ok() {});
-    let hub = if capture {
-        None
-    } else {
+    // capture: the switch of each sender's flow (its master_enable)
+    let mut gates = std::collections::HashMap::new();
+    if capture {
+        for port in &port_defs {
+            gates.insert(nmos::port_key(&port.label), Arc::new(AtomicBool::new(true)));
+        }
+    }
+    let hub = {
         let mut hub_ports = std::collections::HashMap::new();
         for port in &port_defs {
             let (tx, rx) = std::sync::mpsc::channel();
-            hub_ports.insert(
-                nmos::port_key(&port.label),
-                Arc::new(nmos::HubPort::new(tx, port.channels as usize)),
-            );
+            let hub_port = Arc::new(nmos::HubPort::new(tx, port.channels as usize));
+            let reconnect = hub_port.reconnect.clone();
+            hub_ports.insert(nmos::port_key(&port.label), hub_port);
             play_ports.push(PlayPort::new(
                 port.first_channel as usize..(port.first_channel + port.channels) as usize,
                 rx,
                 commit,
                 graveyard.clone(),
+                reconnect,
             ));
         }
         // a read waits for the data for at most a quarter of a block
@@ -192,6 +211,7 @@ fn run() -> Result<u8, (u8, String)> {
             stop: stop.clone(),
             read_timeout: timeout,
             ports: hub_ports,
+            gates: gates.clone(),
             scan_path: config.scan_path.clone(),
             own: config.output_domain_dir.clone(),
         }))
@@ -200,6 +220,10 @@ fn run() -> Result<u8, (u8, String)> {
 
     let mut port_list = Vec::new();
     if let Some(instance) = &instance {
+        // flows that a crashed instance left behind (no writer holds them) go away
+        if let Err(e) = instance.garbage_collect() {
+            tracing::warn!("{e}");
+        }
         for port in &port_defs {
             let ids = nmos::output_ids(&node, &config.nmos_seed, port);
             let flow = ids.mxl_flow;
@@ -235,10 +259,19 @@ fn run() -> Result<u8, (u8, String)> {
                 writer.buffer_length,
                 writer.commit_hint
             );
+            let make = {
+                let (instance, def, commit) =
+                    (instance.clone(), def.clone(), config.commit_samples);
+                Box::new(move || instance.create_samples_writer(&def, commit))
+            };
+            let gate = gates
+                .get(&nmos::port_key(&port.label))
+                .cloned()
+                .unwrap_or_default();
             port_list.push(Port {
                 channels: port.first_channel as usize
                     ..(port.first_channel + port.channels) as usize,
-                sink: Box::new(writer),
+                sink: Box::new(SwitchedWriter::new(writer, gate, make)),
             });
         }
     }
@@ -260,12 +293,16 @@ fn run() -> Result<u8, (u8, String)> {
     node.start_registration();
     runtime.spawn(nmos_server.run());
     {
-        // /readyz: registered with the registry, when one is required
+        // /readyz: the registry was reached once, when one is required
         let (node, metrics) = (node.clone(), metrics.clone());
         runtime.spawn(async move {
             loop {
                 let ok = !node.registration_required() || node.is_registered();
                 metrics.nmos_ok.store(ok, Relaxed);
+                if ok {
+                    // once reached, a registry outage does not make the pod unready
+                    metrics.registry_seen.store(true, Relaxed);
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
@@ -278,6 +315,9 @@ fn run() -> Result<u8, (u8, String)> {
     let capacity = (target * 8).max(4800);
     let card_ok = Arc::new(AtomicBool::new(false));
     let priority = config.rt_priority;
+    let _ = metrics
+        .grid_thread
+        .set(if capture { "writer" } else { "player" });
     let (card, grid) = if capture {
         let card = {
             let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
@@ -286,7 +326,7 @@ fn run() -> Result<u8, (u8, String)> {
         let grid = {
             let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
             std::thread::spawn(move || {
-                raise_priority("writer", priority);
+                raise_priority("writer", priority, &m);
                 let maker = BlockMaker::new(consumer, channels, commit, target, period);
                 run_writer(&WriterConfig { commit }, maker, port_list, &m, &ok, &s);
             })
@@ -303,7 +343,7 @@ fn run() -> Result<u8, (u8, String)> {
             let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
             let delay = config.playback_delay as usize;
             std::thread::spawn(move || {
-                raise_priority("player", priority);
+                raise_priority("player", priority, &m);
                 let player = BlockPlayer::new(producer, capacity, channels, commit, target, period);
                 run_player(
                     &PlayerConfig { commit, delay },
@@ -370,11 +410,12 @@ fn run() -> Result<u8, (u8, String)> {
 }
 
 /// Give the calling thread SCHED_FIFO when asked for (logs and goes on if it fails).
-fn raise_priority(name: &str, priority: Option<u8>) {
+fn raise_priority(name: &str, priority: Option<u8>, metrics: &Metrics) {
     if let Some(p) = priority {
         // SAFETY: pthread_self is always valid.
-        if let Err(e) = rt::set_thread_fifo(unsafe { libc::pthread_self() }, p) {
-            tracing::warn!("{name} thread: SCHED_FIFO {p} failed: {e}");
+        match rt::set_thread_fifo(unsafe { libc::pthread_self() }, p) {
+            Ok(()) => metrics.rt_active.store(true, Relaxed),
+            Err(e) => tracing::warn!("{name} thread: SCHED_FIFO {p} failed: {e}"),
         }
     }
 }

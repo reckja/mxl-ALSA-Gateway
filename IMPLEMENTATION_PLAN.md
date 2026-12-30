@@ -16,7 +16,7 @@
 | # | Topic | Decision needed from the owner |
 | --- | --- | --- |
 | D1 | Setting names: `ALSA_*`, `COMMIT_SAMPLES`, `CHANNEL_GROUPS`, `FIFO_TARGET_SAMPLES`, `GATEWAY_RT_PRIORITY`, `GATEWAY_CONFIG_FILE` | Confirm or rename before 1.0.0. |
-| D2 | Default ports: web 8210, NMOS 3362 | Confirm against the platform's port plan. |
+| D2 | Default ports: web 8220, NMOS 3362 (NMOS WebSocket 3363) | Confirmed by the platform (8210 is taken). |
 | D3 | Port labels `Capture <n>` and `Playback <n>` | Confirm; labels are a contract with the platform. |
 | D4 | Metric prefix `mxl_alsa_gateway_` | Confirm. |
 | D5 | V13 widgets: N/A until a web UI exists; a meter widget is a candidate | Decide later. |
@@ -30,7 +30,7 @@
 | D13 | `GATEWAY_RT_PRIORITY` accepts `off` and `0` as unset. | Matches the documented default. |
 | D14 | Ids follow `mxl-nmos` `derive_id(seed, key)` (same namespace as the platform); domain id key `mxl-output-domain`, flow id key `output/<label>/mxl-flow`. | Keeps ids compatible with the audio player and mixer. |
 | D15 | Servo: at most one sample per block; a fill more than 4 blocks from the target asks for a resync (drop or pad, then `reset`). | With `COMMIT_SAMPLES` 4800 the correction is only about 200 ppm; keep commits small. |
-| D16 | Playback reads a fixed `PLAYBACK_DELAY_SAMPLES` (default 3 blocks) behind the clock, not the adaptive delay of the mixer. | Simple and predictable; tune on hardware. |
+| D16 | Playback reads `PLAYBACK_DELAY_SAMPLES` (default 480) behind the clock, raised per source to 2 x its commit hint + 48; no adaptive delay like the mixer. | Simple and predictable; sources on other hosts may need a larger setting. |
 | D17 | Playback opens a flow in a short-lived thread (retry every 500 ms) so IS-05 never waits for media. | Matches the `mxl-nmos` activation contract. |
 | D18 | Receivers carry no channel-count constraint set; a flow with the wrong channel count is refused at open (logged once). | The designer connects only equal channel counts anyway. |
 
@@ -40,13 +40,13 @@
 | --- | --- | --- |
 | V1 Settings | partly met: environment, file, defaults, exit code 78; table in SPECIFICATION.md | `src/config.rs` |
 | V2 MXL domains and flows | implemented, untested on hardware (M1) | |
-| V3 NMOS identity | open (M2) | |
-| V4 Registry without DNS-SD | open (M2) | |
-| V5 IP literals only | open (M2) | |
-| V6 Ports | partly (M1: flows per port; NMOS ports in M2) | `src/groups.rs` |
+| V3 NMOS identity | implemented (M2), untested on the platform | `src/nmos.rs` |
+| V4 Registry without DNS-SD | implemented via `mxl-nmos` settings (M2) | |
+| V5 IP literals only | implemented via `mxl-nmos` settings (M2) | |
+| V6 Ports | implemented (flows, senders, receivers per port) | `src/groups.rs` |
 | V7 Health and metrics | implemented (M1) | |
 | V8 Clean shutdown | implemented (M1), exit 143 on SIGTERM | |
-| V9 IS-05 | open (M2) | |
+| V9 IS-05 | implemented: receivers connect flows, senders follow `master_enable`; null/auto and foreign-id rules are `mxl-nmos`' and still to be tested here | |
 | V10 Export and import | N/A (D6) | |
 | V11 State and library | N/A (D6); `STATE_DIR` only | |
 | V12 Real time and resources | partly met: CPU plan, capability raise, image `setcap` | `src/rt.rs`, `docker/Dockerfile` |
@@ -66,7 +66,6 @@ measurement is listed here.
 - A xrun is counted, but the FIFO is not flushed; the servo corrects the shift.
 - `S24_LE` (4 byte) cards fall back to `S16_LE`; set `ALSA_FORMAT` where needed.
 - The shutdown waits at most `SHUTDOWN_TIMEOUT_S` for the threads.
-- Playback: a flow that is replaced (new file) while connected is dropped (`Gone`) and only re-opened by the next activation; no automatic reconnect.
 - Playback: the read timeouts of several receivers add up within one block (no per-block time budget yet).
 - Playback card thread: a period taken from the FIFO is lost on EINTR; partial `writei` is not handled.
 - Playback: all receivers of an instance share one servo and one card clock; the delay is fixed.

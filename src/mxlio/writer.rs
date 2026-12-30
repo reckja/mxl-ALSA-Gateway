@@ -42,6 +42,15 @@ impl WriterInstance {
         Ok(Self { api, instance })
     }
 
+    /// Remove flows that no writer holds any more (left behind by a crash).
+    pub fn garbage_collect(&self) -> Result<(), String> {
+        // SAFETY: valid instance.
+        status(
+            unsafe { self.api.garbage_collect_flows(self.instance) },
+            "garbage collect flows",
+        )
+    }
+
     /// Create (or open) a continuous flow. `commit_samples` becomes both the commit
     /// and the sync batch hint.
     pub fn create_samples_writer(
@@ -182,5 +191,64 @@ impl crate::engine::BlockSink for SamplesWriter {
         SamplesWriter::write(self, head, count, |c, offset, dst| {
             dst.copy_from_slice(&planes[c][offset..offset + dst.len()]);
         })
+    }
+}
+
+/// A flow that follows the `master_enable` of its NMOS sender (BCP-007-03): while it is
+/// off the flow does not exist (the writer is released, which removes the flow); when it
+/// goes on again the flow is created with the same id. The next block after a switch
+/// creates or removes it, so the (rare) file work happens in the writer thread.
+pub struct SwitchedWriter {
+    writer: Option<SamplesWriter>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+    make: Box<dyn Fn() -> Result<SamplesWriter, String> + Send>,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl SwitchedWriter {
+    pub fn new(
+        writer: SamplesWriter,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        make: Box<dyn Fn() -> Result<SamplesWriter, String> + Send>,
+    ) -> Self {
+        Self {
+            writer: Some(writer),
+            enabled,
+            make,
+            retry_at: None,
+        }
+    }
+}
+
+impl crate::engine::BlockSink for SwitchedWriter {
+    fn write(&mut self, head: u64, count: usize, planes: &[Vec<f32>]) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.enabled.load(Relaxed) {
+            if self.writer.take().is_some() {
+                tracing::info!("sender disabled: flow removed");
+            }
+            return Ok(());
+        }
+        if self.writer.is_none() {
+            if self.retry_at.is_some_and(|t| std::time::Instant::now() < t) {
+                return Ok(());
+            }
+            match (self.make)() {
+                Ok(w) => {
+                    tracing::info!("sender enabled: flow created");
+                    self.writer = Some(w);
+                    self.retry_at = None;
+                }
+                Err(e) => {
+                    self.retry_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                    return Err(format!("flow could not be created: {e}"));
+                }
+            }
+        }
+        match self.writer.as_mut() {
+            Some(w) => crate::engine::BlockSink::write(w, head, count, planes),
+            None => Ok(()),
+        }
     }
 }

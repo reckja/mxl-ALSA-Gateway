@@ -3,7 +3,7 @@
 #
 # GATEWAY_IMAGE: the released image, pinned by digest, for example
 #   ghcr.io/<owner>/mxl-alsa-gateway@sha256:<digest>
-# Ports: web 8210, NMOS 3362 (proposed, see IMPLEMENTATION_PLAN.md D2).
+# Ports: web 8220, NMOS 3362 (proposed, see IMPLEMENTATION_PLAN.md D2).
 # The device must be the card to use; `group_add` gives access to /dev/snd.
 
   alsa-gateway-card1-capture:
@@ -29,7 +29,7 @@
       MXL_OUTPUT_DOMAIN_DIR: /Volumes/mxl/alsa-card1-capture
       STATE_DIR: /config
       GATEWAY_RT_PRIORITY: "49"      # keep below 50 (kernel IRQ threads)
-      WEB_PORT: "8210"
+      WEB_PORT: "8220"
       NMOS_PORT: "3362"
     volumes:
       - *mxl-root

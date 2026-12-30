@@ -176,15 +176,16 @@ pub fn ensure_output_domain(
             existing.id
         );
     }
-    finish(
-        dir,
-        history_ns,
-        OutputDomain {
-            id: existing.id,
-            created: false,
-            foreign,
-        },
-    )
+    let domain = OutputDomain {
+        id: existing.id,
+        created: false,
+        foreign,
+    };
+    if foreign {
+        // not ours: write nothing (the caller refuses to start)
+        return Ok(domain);
+    }
+    finish(dir, history_ns, domain)
 }
 
 fn finish(dir: &Path, history_ns: u64, domain: OutputDomain) -> Result<OutputDomain, DomainError> {
@@ -324,6 +325,23 @@ mod tests {
             std::fs::read_to_string(bad.join("domain_def.json")).unwrap(),
             "{"
         );
+    }
+
+    #[test]
+    fn a_foreign_domain_is_reported_and_nothing_is_written() {
+        let dir = std::env::temp_dir().join(format!("mxl-alsa-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = Uuid::from_u128(1);
+        std::fs::write(
+            dir.join("domain_def.json"),
+            serde_json::json!({"id": other.to_string(), "label": "x", "description": "", "tags": {}}).to_string(),
+        )
+        .unwrap();
+        let out = ensure_output_domain(&dir, Uuid::from_u128(2), "l", 1).unwrap();
+        assert!(out.foreign && out.id == other);
+        assert!(!dir.join("options.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

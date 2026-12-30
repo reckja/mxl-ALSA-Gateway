@@ -11,6 +11,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
 use crate::metrics::Metrics;
 use crate::resample::stretch;
@@ -30,6 +31,12 @@ pub enum SourceError {
 pub trait Source {
     /// Fill each plane with `count` samples: the range `[end - count, end)`.
     fn read(&mut self, end: u64, count: usize, planes: &mut [Vec<f32>]) -> Result<(), SourceError>;
+
+    /// The least delay behind the clock (in samples) at which this source has its data
+    /// ready, from its commit batch size. 0: no requirement.
+    fn required_delay(&self) -> usize {
+        0
+    }
 }
 
 /// A change of the connection of a receiver: a new source, or none.
@@ -43,6 +50,12 @@ pub struct PlayPort {
     source: Option<Box<dyn Source + Send>>,
     /// Where a replaced source goes to be dropped off the audio thread.
     graveyard: Sender<Box<dyn Source + Send>>,
+    /// Set when the source was dropped because it is gone or silent for too long: the
+    /// NMOS side opens the flow again.
+    reconnect: Arc<AtomicBool>,
+    /// Delay behind the clock for the current source.
+    delay: usize,
+    misses_in_a_row: u32,
     planes: Vec<Vec<f32>>,
 }
 
@@ -52,6 +65,7 @@ impl PlayPort {
         control: Receiver<Connection>,
         commit: usize,
         graveyard: Sender<Box<dyn Source + Send>>,
+        reconnect: Arc<AtomicBool>,
     ) -> Self {
         let planes = vec![vec![0.0; commit + 1]; channels.len()];
         Self {
@@ -59,6 +73,9 @@ impl PlayPort {
             control,
             source: None,
             graveyard,
+            reconnect,
+            delay: 0,
+            misses_in_a_row: 0,
             planes,
         }
     }
@@ -182,6 +199,9 @@ pub struct PlayerConfig {
 
 const ONE_SECOND: u64 = NANOS;
 
+/// Blocks without data before a source is opened again (1 ms blocks: about a second).
+const RECONNECT_AFTER_BLOCKS: u32 = 1000;
+
 /// Read all ports for the block that ends (exclusive) at `head` into `player.input`.
 pub fn read_ports(
     ports: &mut [PlayPort],
@@ -191,29 +211,47 @@ pub fn read_ports(
     metrics: &Metrics,
 ) {
     let count = config.commit + 1;
-    // the block [head - delay - commit, head - delay), plus one sample of lookahead
-    let end = head - config.delay as u64 + 1;
     for port in ports.iter_mut() {
         while let Ok(connection) = port.control.try_recv() {
+            if let Some(source) = &connection {
+                // a source with big blocks needs a bigger delay (and a remote one more still)
+                port.delay = config.delay.max(source.required_delay());
+            }
+            port.misses_in_a_row = 0;
             if let Some(old) = std::mem::replace(&mut port.source, connection) {
                 let _ = port.graveyard.send(old);
             }
         }
+        // the block [head - delay - commit, head - delay), plus one sample of lookahead
+        let end = head - port.delay as u64 + 1;
         let mut ok = false;
+        let mut drop_source = false;
         if let Some(source) = port.source.as_mut() {
             match source.read(end, count, &mut port.planes) {
-                Ok(()) => ok = true,
+                Ok(()) => {
+                    ok = true;
+                    port.misses_in_a_row = 0;
+                }
                 Err(SourceError::Missed) => {
                     metrics.source_misses.fetch_add(1, Relaxed);
+                    port.misses_in_a_row += 1;
+                    // a source that never delivers may be a flow that was created again:
+                    // after about a second the NMOS side opens it anew
+                    drop_source = port.misses_in_a_row >= RECONNECT_AFTER_BLOCKS;
                 }
                 Err(SourceError::Gone) => {
-                    metrics.source_misses.fetch_add(1, Relaxed);
                     // no logging here; `source_misses` counts it
-                    if let Some(old) = port.source.take() {
-                        let _ = port.graveyard.send(old);
-                    }
+                    metrics.source_misses.fetch_add(1, Relaxed);
+                    drop_source = true;
                 }
             }
+        }
+        if drop_source {
+            if let Some(old) = port.source.take() {
+                let _ = port.graveyard.send(old);
+            }
+            port.misses_in_a_row = 0;
+            port.reconnect.store(true, Relaxed);
         }
         for (i, channel) in port.channels.clone().enumerate() {
             if ok {
@@ -311,7 +349,13 @@ mod tests {
     ) -> (Vec<PlayPort>, std::sync::mpsc::Sender<Connection>) {
         let (tx, rx) = channel();
         (
-            vec![PlayPort::new(0..channels, rx, commit, channel().0)],
+            vec![PlayPort::new(
+                0..channels,
+                rx,
+                commit,
+                channel().0,
+                Arc::default(),
+            )],
             tx,
         )
     }
@@ -373,12 +417,76 @@ mod tests {
     }
 
     #[test]
+    fn a_gone_or_silent_source_asks_for_a_new_connection() {
+        let reconnect: Arc<AtomicBool> = Arc::default();
+        let (tx, rx) = channel();
+        let mut ports = vec![PlayPort::new(0..2, rx, 48, channel().0, reconnect.clone())];
+        let (prod, _cons) = fifo(4096, 2);
+        let mut player = BlockPlayer::new(prod, 4096, 2, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 144,
+        };
+        let m = Metrics::default();
+        tx.send(Some(Box::new(Fails(SourceError::Gone)))).unwrap();
+        read_ports(&mut ports, &mut player, 10_000, &config, &m);
+        assert!(reconnect.swap(false, Relaxed), "Gone asks at once");
+        assert!(!ports[0].connected());
+        tx.send(Some(Box::new(Fails(SourceError::Missed)))).unwrap();
+        for i in 0..RECONNECT_AFTER_BLOCKS - 1 {
+            read_ports(
+                &mut ports,
+                &mut player,
+                10_000 + 48 * u64::from(i),
+                &config,
+                &m,
+            );
+        }
+        assert!(!reconnect.load(Relaxed) && ports[0].connected());
+        read_ports(&mut ports, &mut player, 90_000, &config, &m);
+        assert!(reconnect.load(Relaxed), "a second of silence asks too");
+        assert!(!ports[0].connected());
+    }
+
+    #[test]
+    fn a_source_with_big_blocks_is_read_further_behind() {
+        struct Big;
+        impl Source for Big {
+            fn read(
+                &mut self,
+                end: u64,
+                count: usize,
+                planes: &mut [Vec<f32>],
+            ) -> Result<(), SourceError> {
+                for plane in planes.iter_mut() {
+                    plane[0] = (end - count as u64) as f32;
+                }
+                Ok(())
+            }
+            fn required_delay(&self) -> usize {
+                2000
+            }
+        }
+        let (mut ports, tx) = setup(1, 48);
+        let (prod, _cons) = fifo(4096, 1);
+        let mut player = BlockPlayer::new(prod, 4096, 1, 48, 96, 48);
+        let config = PlayerConfig {
+            commit: 48,
+            delay: 480,
+        };
+        let m = Metrics::default();
+        tx.send(Some(Box::new(Big))).unwrap();
+        read_ports(&mut ports, &mut player, 10_000, &config, &m);
+        assert_eq!(player.input[0][0], (10_000 - 2000 - 48) as f32);
+    }
+
+    #[test]
     fn two_ports_play_on_their_own_channels() {
         let (tx1, rx1) = channel();
         let (tx2, rx2) = channel();
         let mut ports = vec![
-            PlayPort::new(0..1, rx1, 48, channel().0),
-            PlayPort::new(1..3, rx2, 48, channel().0),
+            PlayPort::new(0..1, rx1, 48, channel().0, Arc::default()),
+            PlayPort::new(1..3, rx2, 48, channel().0, Arc::default()),
         ];
         let (prod, mut cons) = fifo(4096, 3);
         let mut player = BlockPlayer::new(prod, 4096, 3, 48, 96, 48);

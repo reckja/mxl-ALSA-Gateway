@@ -42,8 +42,10 @@ pub struct OutputIds {
     pub device: Uuid,
 }
 
-pub fn mxl_flow_id(seed: &str, label: &str) -> Uuid {
-    derive_id(seed, &format!("output/{label}/mxl-flow"))
+/// The MXL flow id of an output. The channel count is part of it: a flow that a crashed
+/// instance left behind with another channel count can then never be in the way.
+pub fn mxl_flow_id(seed: &str, label: &str, channels: usize) -> Uuid {
+    derive_id(seed, &format!("output/{label}/{channels}ch/mxl-flow"))
 }
 
 /// One playback receiver as the activation handler sees it.
@@ -51,6 +53,8 @@ pub struct HubPort {
     pub control: Mutex<ChannelSender<Connection>>,
     pub channels: usize,
     generation: AtomicU64,
+    /// Set by the player when the flow has to be opened again.
+    pub reconnect: Arc<AtomicBool>,
 }
 
 impl HubPort {
@@ -59,6 +63,7 @@ impl HubPort {
             control: Mutex::new(control),
             channels,
             generation: AtomicU64::new(0),
+            reconnect: Arc::default(),
         }
     }
 }
@@ -70,8 +75,10 @@ pub struct Hub {
     pub stop: Arc<AtomicBool>,
     /// How long one read of a flow may wait.
     pub read_timeout: Duration,
-    /// Receiver key to port.
+    /// Receiver key to port (playback).
     pub ports: HashMap<String, Arc<HubPort>>,
+    /// Sender key to the switch of its flow (capture): `master_enable` of the sender.
+    pub gates: HashMap<String, Arc<AtomicBool>>,
     /// Where the domains are looked up when only their id is known (after a restore).
     pub scan_path: PathBuf,
     pub own: PathBuf,
@@ -121,42 +128,60 @@ impl Hub {
         let hub = self.clone();
         let key = activation.key.clone();
         std::thread::spawn(move || {
-            let mut logged = false;
-            while !hub.stop.load(Relaxed) && port.generation.load(Relaxed) == generation {
-                let path = path.clone().or_else(|| {
-                    let id = domain_id?;
-                    domain::scan(&hub.scan_path, &hub.own)
-                        .into_iter()
-                        .find(|d| d.id == id)
-                        .map(|d| d.path)
-                });
-                let opened = match path {
-                    Some(path) => MxlSource::open(
-                        hub.api.clone(),
-                        &path,
-                        flow,
-                        port.channels,
-                        hub.read_timeout,
-                    ),
-                    None => Err("domain not found yet".to_string()),
-                };
-                match opened {
-                    Ok(source) => {
-                        if let Ok(tx) = port.control.lock() {
-                            if port.generation.load(Relaxed) == generation {
-                                tracing::info!("receiver {key}: connected to flow {flow}");
-                                let _ = tx.send(Some(Box::new(source)));
-                            }
-                        }
+            // keeps the receiver connected for as long as this activation stands: opens
+            // the flow (waiting for it to appear) and opens it again when the player
+            // reports it gone or silent (a sender that restarted creates its flow anew)
+            let current = || !hub.stop.load(Relaxed) && port.generation.load(Relaxed) == generation;
+            port.reconnect.store(false, Relaxed);
+            while current() {
+                let mut logged = false;
+                let source = loop {
+                    if !current() {
                         return;
                     }
-                    Err(e) => {
-                        if !logged {
-                            tracing::warn!("receiver {key}: waiting for the flow: {e}");
-                            logged = true;
+                    let path = path.clone().or_else(|| {
+                        let id = domain_id?;
+                        domain::scan(&hub.scan_path, &hub.own)
+                            .into_iter()
+                            .find(|d| d.id == id)
+                            .map(|d| d.path)
+                    });
+                    let opened = match path {
+                        Some(path) => MxlSource::open(
+                            hub.api.clone(),
+                            &path,
+                            flow,
+                            port.channels,
+                            hub.read_timeout,
+                        ),
+                        None => Err("domain not found yet".to_string()),
+                    };
+                    match opened {
+                        Ok(source) => break source,
+                        Err(e) => {
+                            if !logged {
+                                tracing::warn!("receiver {key}: waiting for the flow: {e}");
+                                logged = true;
+                            }
+                            std::thread::sleep(RETRY);
                         }
-                        std::thread::sleep(RETRY);
                     }
+                };
+                if let Ok(tx) = port.control.lock() {
+                    if port.generation.load(Relaxed) != generation {
+                        return;
+                    }
+                    tracing::info!("receiver {key}: connected to flow {flow}");
+                    port.reconnect.store(false, Relaxed);
+                    let _ = tx.send(Some(Box::new(source)));
+                }
+                while current() && !port.reconnect.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if current() {
+                    tracing::warn!(
+                        "receiver {key}: flow {flow} is gone or silent; opening it again"
+                    );
                 }
             }
         });
@@ -181,6 +206,12 @@ pub fn create_node(config: &Config, hub: Option<Arc<Hub>>) -> Result<Node, Strin
             );
             match (&hub, activation.role) {
                 (Some(hub), Role::Receiver) => hub.activate(&activation),
+                (Some(hub), Role::Sender) => {
+                    if let Some(gate) = hub.gates.get(&activation.key) {
+                        gate.store(activation.master_enable, Relaxed);
+                    }
+                    Ok(())
+                }
                 _ => Ok(()),
             }
         })
@@ -210,7 +241,7 @@ pub fn create_node(config: &Config, hub: Option<Arc<Hub>>) -> Result<Node, Strin
 pub fn output_ids(node: &Node, seed: &str, port: &Port) -> OutputIds {
     let key = port_key(&port.label);
     OutputIds {
-        mxl_flow: mxl_flow_id(seed, &port.label),
+        mxl_flow: mxl_flow_id(seed, &port.label, port.channels as usize),
         source: node.resource_id(ResourceType::Source, &key),
         device: node.resource_id(ResourceType::Device, DEVICE_KEY),
         key,
@@ -330,8 +361,21 @@ mod tests {
 
     #[test]
     fn the_flow_id_depends_on_seed_and_label() {
-        assert_eq!(mxl_flow_id("s", "Capture 1"), mxl_flow_id("s", "Capture 1"));
-        assert_ne!(mxl_flow_id("s", "Capture 1"), mxl_flow_id("s", "Capture 2"));
-        assert_ne!(mxl_flow_id("s", "Capture 1"), mxl_flow_id("t", "Capture 1"));
+        assert_eq!(
+            mxl_flow_id("s", "Capture 1", 2),
+            mxl_flow_id("s", "Capture 1", 2)
+        );
+        assert_ne!(
+            mxl_flow_id("s", "Capture 1", 2),
+            mxl_flow_id("s", "Capture 2", 2)
+        );
+        assert_ne!(
+            mxl_flow_id("s", "Capture 1", 2),
+            mxl_flow_id("t", "Capture 1", 2)
+        );
+        assert_ne!(
+            mxl_flow_id("s", "Capture 1", 2),
+            mxl_flow_id("s", "Capture 1", 4)
+        );
     }
 }

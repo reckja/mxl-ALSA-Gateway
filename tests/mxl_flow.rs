@@ -208,3 +208,48 @@ fn the_reader_source_reads_what_the_sink_wrote() {
     )
     .is_err());
 }
+
+#[test]
+#[ignore = "needs libmxl"]
+fn a_switched_flow_goes_away_and_comes_back_with_the_same_id() {
+    use mxl_alsa_gateway::engine::BlockSink;
+    use mxl_alsa_gateway::mxlio::writer::SwitchedWriter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let domain_dir = dir.path().join("sw.mxl-domain");
+    domain::ensure_output_domain(&domain_dir, derive_id("t", "d2"), "Sw", 200_000_000).unwrap();
+    let api = mxlio::load().unwrap();
+    let flow = derive_id("t", "sw-flow");
+    let def = audio_flow_def(
+        flow,
+        derive_id("t", "s2"),
+        derive_id("t", "dev2"),
+        "Sw",
+        CHANNELS,
+    );
+    let instance = Arc::new(WriterInstance::new(api.clone(), &domain_dir).unwrap());
+    let writer = instance.create_samples_writer(&def, COMMIT as u32).unwrap();
+    let gate = Arc::new(AtomicBool::new(true));
+    let make = {
+        let (instance, def) = (instance.clone(), def.clone());
+        Box::new(move || instance.create_samples_writer(&def, COMMIT as u32))
+    };
+    let mut sw = SwitchedWriter::new(writer, gate.clone(), make);
+    let exists = || {
+        let reader_instance =
+            mxl::MxlInstance::new(api.clone(), &domain_dir.display().to_string(), "").unwrap();
+        reader_instance
+            .create_flow_reader(&flow.to_string())
+            .is_ok()
+    };
+    let block = vec![vec![0.25f32; COMMIT]; CHANNELS];
+    let head = (index_at(tai_ns()) / COMMIT as u64 + 2) * COMMIT as u64;
+    sw.write(head, COMMIT, &block).unwrap();
+    assert!(exists());
+    gate.store(false, Relaxed);
+    sw.write(head + COMMIT as u64, COMMIT, &block).unwrap();
+    assert!(!exists(), "disabled: the flow is removed");
+    gate.store(true, Relaxed);
+    sw.write(head + 2 * COMMIT as u64, COMMIT, &block).unwrap();
+    assert!(exists(), "enabled: the flow is back with the same id");
+}

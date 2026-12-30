@@ -48,7 +48,7 @@ important ones:
 | `CHANNEL_GROUPS` | channels per MXL flow, for example `2,2,2,2` |
 | `COMMIT_SAMPLES` | samples per MXL commit (default 48 = 1 ms) |
 | `ALSA_PERIOD_FRAMES` | ALSA period size (default 48) |
-| `PLAYBACK_DELAY_SAMPLES` | playback: how far behind the clock the flows are read (default 3 x commit) |
+| `PLAYBACK_DELAY_SAMPLES` | playback: how far behind the clock the flows are read (default 480, raised per source to its commit size) |
 | `GATEWAY_RT_PRIORITY` | real-time priority 1 to 49 (default off) |
 
 Example:

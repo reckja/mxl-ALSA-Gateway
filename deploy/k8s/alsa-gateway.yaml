@@ -46,7 +46,7 @@ spec:
         - name: alsa-gateway
           image: ghcr.io/example/mxl-alsa-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000
           ports:
-            - {name: web, containerPort: 8210}
+            - {name: web, containerPort: 8220}
             - {name: nmos, containerPort: 3362}
           env:
             - {name: ALSA_DEVICE, value: "hw:CARD=Example,DEV=0"}
@@ -101,4 +101,4 @@ spec:
   selector:
     app: alsa-gateway-card1-capture
   ports:
-    - {name: web, port: 8210, targetPort: web}
+    - {name: web, port: 8220, targetPort: web}

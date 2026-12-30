@@ -8,7 +8,14 @@ pub struct Metrics {
     pub flows_ready: AtomicBool,
     pub clock_ok: AtomicBool,
     /// The NMOS node is registered, or no registry is required.
+    /// Currently registered with the registry (or none required).
     pub nmos_ok: AtomicBool,
+    /// The registry was reached at least once (or none required).
+    pub registry_seen: AtomicBool,
+    /// A real-time priority is in force on the audio threads.
+    pub rt_active: AtomicBool,
+    /// Name of the thread on the commit grid ("writer" or "player"), for `/livez`.
+    pub grid_thread: std::sync::OnceLock<&'static str>,
     /// `CLOCK_TAI - CLOCK_REALTIME` in seconds, as measured at start.
     pub tai_offset_s: AtomicI64,
     pub blocks_written: AtomicU64,
@@ -36,35 +43,47 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// `(ready, text)`. Ready: the card is open, the flows exist and the clock is sane.
+    /// `(ready, text)`. Ready (HTTP 200): the API and the flows are there and the registry
+    /// was reached once. The card, the clock and the current registration only show in
+    /// the text and the metrics: a missing card must not take the pod's web access away.
     pub fn readiness(&self) -> (bool, String) {
         let card = self.card_open.load(Relaxed);
         let flows = self.flows_ready.load(Relaxed);
         let clock = self.clock_ok.load(Relaxed);
         let nmos = self.nmos_ok.load(Relaxed);
-        let ready = card && flows && clock && nmos;
+        let ready = flows && self.registry_seen.load(Relaxed);
         (
             ready,
             format!(
-                "{{\"ready\":{ready},\"card_open\":{card},\"flows\":{flows},\"clock_ok\":{clock},\"nmos\":{nmos},\"tai_offset_s\":{}}}\n",
+                "{{\"ready\":{ready},\"card_open\":{card},\"flows\":{flows},\"clock_ok\":{clock},\"registered\":{nmos},\"tai_offset_s\":{}}}\n",
                 self.tai_offset_s.load(Relaxed)
             ),
         )
     }
 
-    /// Alive while the writer commits blocks: the last one is less than 3 s old. Before
-    /// the first block (start-up) the process counts as alive.
+    /// Alive while the audio thread on the grid commits blocks: the last one is less
+    /// than 10 s old. Before the first block (start-up) the process counts as alive.
     pub fn liveness(&self, now_ns: u64) -> (bool, String) {
         let last = self.last_block_ns.load(Relaxed);
-        if last == 0 || now_ns.saturating_sub(last) < 3_000_000_000 {
+        if last == 0 || now_ns.saturating_sub(last) < 10_000_000_000 {
             (true, "ok\n".into())
         } else {
-            (false, "the writer thread has stopped committing\n".into())
+            (
+                false,
+                format!(
+                    "the {} thread has stopped committing\n",
+                    self.grid_thread.get().copied().unwrap_or("audio")
+                ),
+            )
         }
     }
 
     pub fn render(&self) -> String {
         let mut out = String::new();
+        out.push_str(&format!(
+            "# HELP mxl_alsa_gateway_build_info Version of the gateway\n# TYPE mxl_alsa_gateway_build_info gauge\nmxl_alsa_gateway_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        ));
         let mut line = |name: &str, kind: &str, help: &str, value: i64| {
             out.push_str(&format!(
                 "# HELP mxl_alsa_gateway_{name} {help}\n# TYPE mxl_alsa_gateway_{name} {kind}\nmxl_alsa_gateway_{name} {value}\n"
@@ -72,6 +91,12 @@ impl Metrics {
         };
         let g = |a: &AtomicU64| a.load(Relaxed) as i64;
         let b = |a: &AtomicBool| i64::from(a.load(Relaxed));
+        line(
+            "rt_active",
+            "gauge",
+            "1 while the audio threads run with a real-time priority",
+            b(&self.rt_active),
+        );
         line(
             "card_open",
             "gauge",
@@ -184,16 +209,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readiness_needs_card_flows_and_clock() {
+    fn readiness_needs_flows_and_one_registration_but_not_the_card() {
         let m = Metrics::default();
         assert!(!m.readiness().0);
-        m.card_open.store(true, Relaxed);
         m.flows_ready.store(true, Relaxed);
         assert!(!m.readiness().0);
-        m.clock_ok.store(true, Relaxed);
-        assert!(!m.readiness().0);
-        m.nmos_ok.store(true, Relaxed);
-        assert!(m.readiness().0);
+        m.registry_seen.store(true, Relaxed);
+        // no card, no clock, registry gone again: still ready
+        let (ready, text) = m.readiness();
+        assert!(ready);
+        assert!(text.contains("\"card_open\":false"));
     }
 
     #[test]
@@ -202,7 +227,7 @@ mod tests {
         assert!(m.liveness(10_000_000_000).0);
         m.last_block_ns.store(10_000_000_000, Relaxed);
         assert!(m.liveness(11_000_000_000).0);
-        assert!(!m.liveness(14_000_000_000).0);
+        assert!(!m.liveness(21_000_000_000).0);
     }
 
     #[test]
