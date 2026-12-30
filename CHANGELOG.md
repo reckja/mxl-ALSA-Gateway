@@ -5,6 +5,8 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-30
+
 ### Changed
 - mxl-nmos 0.1.3 with `fixed_sender_ids()`: foreign flow or domain ids of a sender are refused with
   400 already when staging (also scheduled and in bulk). After a restart a sender keeps its
