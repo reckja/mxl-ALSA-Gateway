@@ -179,12 +179,14 @@ impl Config {
             Some(_) => Some(number("GATEWAY_RT_PRIORITY", 0, 1, 49)? as u8),
         };
 
-        let cpu_pinning = !matches!(
-            get("GATEWAY_CPU_PINNING")
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("off" | "0" | "false" | "no")
-        );
+        let cpu_pinning = match get("GATEWAY_CPU_PINNING") {
+            None => false,
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "yes" => true,
+                "off" | "0" | "false" | "no" | "" => false,
+                other => return Err(format!("GATEWAY_CPU_PINNING: '{other}' is not on or off")),
+            },
+        };
 
         let config = Config {
             alsa_device,
@@ -307,7 +309,7 @@ mod tests {
         assert_eq!(c.web_port, DEFAULT_WEB_PORT);
         assert_eq!(c.history_ns, 200_000_000);
         assert_eq!(c.rt_priority, None);
-        assert!(c.cpu_pinning);
+        assert!(!c.cpu_pinning);
         assert_eq!(c.format, None);
         assert_eq!(c.nmos_seed, "hw:CARD=Example,DEV=0");
         assert!(!c.cleanup_on_exit);
@@ -315,6 +317,13 @@ mod tests {
             .output_domain_dir
             .to_string_lossy()
             .ends_with(&format!("{}.mxl-domain", c.output_domain_id)));
+    }
+
+    #[test]
+    fn cpu_pinning_is_off_unless_asked_and_an_unknown_value_is_refused() {
+        assert!(with(&[("GATEWAY_CPU_PINNING", "on")]).unwrap().cpu_pinning);
+        assert!(!with(&[("GATEWAY_CPU_PINNING", "off")]).unwrap().cpu_pinning);
+        assert!(with(&[("GATEWAY_CPU_PINNING", "maybe")]).is_err());
     }
 
     fn with(extra: &[(&str, &str)]) -> Result<Config, String> {

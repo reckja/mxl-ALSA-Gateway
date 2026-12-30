@@ -68,7 +68,7 @@ a restart.
 | `COMMIT_SAMPLES` | `48` | Samples per MXL commit, also `maxCommitBatchSizeHint` and `maxSyncBatchSizeHint` (1 to 4800). 48 samples are 1 ms. |
 | `CHANNEL_GROUPS` | all channels in one group | Channel count of each flow, for example `2,2,4`. Each group has 1 to 64 channels; the sum MUST NOT exceed `ALSA_CHANNELS`. More than 64 channels need this setting. |
 | `FIFO_TARGET_SAMPLES` | `COMMIT_SAMPLES + ALSA_PERIOD_FRAMES` | Target fill of the elastic buffer (section 6). |
-| `PLAYBACK_DELAY_SAMPLES` | `480` (10 ms) | Playback only: the least delay behind the TAI clock at which the flows are read (`COMMIT_SAMPLES` to 48000). Per source it is raised to twice its `maxCommitBatchSizeHint` plus 48 samples. A source on another host may need more. |
+| `PLAYBACK_DELAY_SAMPLES` | `480` (10 ms) | Playback only: the least delay behind the TAI clock at which the flows are read (`COMMIT_SAMPLES` to 48000). Per source it is raised to twice its `maxCommitBatchSizeHint` plus 48 samples. Limited to half the flow's ring (what MXL lets readers use); a warning is logged once. A source on another host needs more, about 2880 (60 ms). |
 | `STATE_DIR` | `/config` | The only directory the gateway writes besides its MXL domain. |
 | `WEB_PORT` | `8220` | Port of `/livez`, `/readyz` and `/metrics`. **Proposal (D2).** |
 | `NMOS_PORT` | `3362` | Port of the NMOS node (the NMOS WebSocket uses `NMOS_PORT + 1`). **Proposal (D2).** |
@@ -81,7 +81,7 @@ a restart.
 | `MXL_CLEANUP_ON_EXIT` | `false` | Remove the own output domain on a clean shutdown. |
 | `SHUTDOWN_TIMEOUT_S` | `10` | Time allowed for a clean shutdown. |
 | `GATEWAY_RT_PRIORITY` | off | `SCHED_FIFO` priority of the audio threads, 1 to 49. |
-| `GATEWAY_CPU_PINNING` | on | Card, writer and player threads on their own CPUs of the process mask; other threads on the rest. `off`, `0`, `false`, `no` disable. |
+| `GATEWAY_CPU_PINNING` | off | Card, writer and player threads on their own CPUs of the process mask; other threads on the rest. `on`, `1`, `true`, `yes` enable, `off`, `0`, `false`, `no` disable; anything else is an invalid setting (exit 78). Only with CPUs of the container's own. |
 
 Registry settings (`NMOS_REGISTRY_ADDRESS`, `NMOS_REGISTRY_PORT`,
 `NMOS_QUERY_ADDRESS`, `NMOS_QUERY_PORT`, `NMOS_DNS_SD`, `NMOS_HOST_ADDRESS`,
@@ -224,7 +224,7 @@ at start (exit code 78). No resampling to other rates is done.
 - The flow definition: `format` `urn:x-nmos:format:audio`, `media_type`
   `audio/float32`, `sample_rate` 48000/1, `channel_count` of the group,
   `bit_depth` 32.
-- The NMOS library is `mxl-nmos` (pure Rust, tag v0.1.1), as in the audio player
+- The NMOS library is `mxl-nmos` (pure Rust, tag v0.1.3), as in the audio player
   and the mixer. It has no NMOS control (IS-12, BCP-008). Control of gain and
   phantom power through NMOS needs work in that library or an own server, and is
   not part of the first versions.

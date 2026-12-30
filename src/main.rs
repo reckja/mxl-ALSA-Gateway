@@ -211,8 +211,6 @@ fn run() -> Result<u8, (u8, String)> {
                 nmos::port_key(&port.label),
                 nmos::Gate {
                     enabled: Arc::new(AtomicBool::new(true)),
-                    flow: nmos::mxl_flow_id(&config.nmos_seed, &port.label, port.channels as usize),
-                    domain: config.output_domain_id,
                 },
             );
         }
@@ -346,10 +344,15 @@ fn run() -> Result<u8, (u8, String)> {
         if capture {
             period as u64
         } else {
-            u64::from(config.playback_delay) + alsa_buffer as u64
+            alsa_buffer as u64
         },
         Relaxed,
     );
+    if !capture {
+        metrics
+            .read_delay_frames
+            .store(u64::from(config.playback_delay), Relaxed);
+    }
     let (producer, consumer) = fifo((target * 8).max(4800), channels);
     let capacity = (target * 8).max(4800);
     let card_ok = Arc::new(AtomicBool::new(false));
