@@ -5,6 +5,22 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+### Added
+- CPU pinning (`GATEWAY_CPU_PINNING`, on by default): card, writer and player threads get their own
+  CPUs of the container's mask, everything else the rest. Logged at the start.
+- Metrics `latency_estimate_frames` (fixed part plus current FIFO fill, without USB and converter
+  delays) and `errors_total{cause=...}`.
+- Receivers announce their channel count as a BCP-004-01 constraint.
+- Senders refuse an activation with a flow or domain id that is not their own.
+
+### Changed
+- Playback resampler is cubic (Catmull-Rom) instead of linear; the error at 10 kHz drops from
+  about 15 % to 4.7 %, below 5 kHz it stays under 1 %.
+
+### Known limit
+- mxl-nmos 0.1.1 accepts foreign ids when staging or scheduling (200/202); the gateway refuses at
+  the activation (HTTP 500 for a flow, 400 for a domain). A refusal at staging needs a change there.
+
 ## [0.1.2] - 2026-12-30
 
 ### Changed

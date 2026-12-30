@@ -81,6 +81,7 @@ a restart.
 | `MXL_CLEANUP_ON_EXIT` | `false` | Remove the own output domain on a clean shutdown. |
 | `SHUTDOWN_TIMEOUT_S` | `10` | Time allowed for a clean shutdown. |
 | `GATEWAY_RT_PRIORITY` | off | `SCHED_FIFO` priority of the audio threads, 1 to 49. |
+| `GATEWAY_CPU_PINNING` | on | Card, writer and player threads on their own CPUs of the process mask; other threads on the rest. `off`, `0`, `false`, `no` disable. |
 
 Registry settings (`NMOS_REGISTRY_ADDRESS`, `NMOS_REGISTRY_PORT`,
 `NMOS_QUERY_ADDRESS`, `NMOS_QUERY_PORT`, `NMOS_DNS_SD`, `NMOS_HOST_ADDRESS`,

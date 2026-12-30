@@ -81,6 +81,29 @@ fn run() -> Result<u8, (u8, String)> {
             format!("cannot listen on port {}: {e}", config.web_port),
         )
     })?;
+    // The audio threads get their own CPUs of the mask the container has; everything
+    // else (this thread, the web and NMOS threads) keeps the rest.
+    let plan = if config.cpu_pinning {
+        let (plan, error) = rt::CpuPlan::detect();
+        if let Some(e) = error {
+            tracing::warn!("CPU pinning off: {e}");
+        }
+        plan
+    } else {
+        rt::CpuPlan::default()
+    };
+    if plan.audio.is_empty() {
+        tracing::info!("CPU pinning: none");
+    } else {
+        tracing::info!(
+            "CPU pinning: audio threads on {:?}, others on {:?}",
+            plan.audio,
+            plan.others
+        );
+        if let Err(e) = rt::set_current_thread_cpus(&plan.others) {
+            tracing::warn!("CPU pinning of the main thread failed: {e}");
+        }
+    }
     let web = {
         let (m, s) = (metrics.clone(), stop.clone());
         std::thread::spawn(move || mxl_alsa_gateway::http::serve(listener, m, s))
@@ -184,7 +207,14 @@ fn run() -> Result<u8, (u8, String)> {
     let mut gates = std::collections::HashMap::new();
     if capture {
         for port in &port_defs {
-            gates.insert(nmos::port_key(&port.label), Arc::new(AtomicBool::new(true)));
+            gates.insert(
+                nmos::port_key(&port.label),
+                nmos::Gate {
+                    enabled: Arc::new(AtomicBool::new(true)),
+                    flow: nmos::mxl_flow_id(&config.nmos_seed, &port.label, port.channels as usize),
+                    domain: config.output_domain_id,
+                },
+            );
         }
     }
     let hub = {
@@ -207,7 +237,7 @@ fn run() -> Result<u8, (u8, String)> {
             (commit as u64 * 1_000_000_000 / 48_000 / 4).max(100_000),
         );
         Some(Arc::new(nmos::Hub {
-            api: api.clone(),
+            api: Some(api.clone()),
             stop: stop.clone(),
             read_timeout: timeout,
             ports: hub_ports,
@@ -266,7 +296,7 @@ fn run() -> Result<u8, (u8, String)> {
             };
             let gate = gates
                 .get(&nmos::port_key(&port.label))
-                .cloned()
+                .map(|g| g.enabled.clone())
                 .unwrap_or_default();
             port_list.push(Port {
                 channels: port.first_channel as usize
@@ -311,6 +341,15 @@ fn run() -> Result<u8, (u8, String)> {
 
     // card thread and the thread on the commit grid
     let target = config.fifo_target.map_or(commit + period, |t| t as usize);
+    let alsa_buffer = period * config.periods as usize;
+    metrics.latency_fixed_frames.store(
+        if capture {
+            period as u64
+        } else {
+            u64::from(config.playback_delay) + alsa_buffer as u64
+        },
+        Relaxed,
+    );
     let (producer, consumer) = fifo((target * 8).max(4800), channels);
     let capacity = (target * 8).max(4800);
     let card_ok = Arc::new(AtomicBool::new(false));
@@ -321,11 +360,19 @@ fn run() -> Result<u8, (u8, String)> {
     let (card, grid) = if capture {
         let card = {
             let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
-            std::thread::spawn(move || run_card(&card_config, producer, &m, &ok, &s, priority))
+            {
+                let cpus = plan.audio.clone();
+                std::thread::spawn(move || {
+                    pin("card", &cpus);
+                    run_card(&card_config, producer, &m, &ok, &s, priority)
+                })
+            }
         };
         let grid = {
             let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
+            let cpus = plan.audio.clone();
             std::thread::spawn(move || {
+                pin("writer", &cpus);
                 raise_priority("writer", priority, &m);
                 let maker = BlockMaker::new(consumer, channels, commit, target, period);
                 run_writer(&WriterConfig { commit }, maker, port_list, &m, &ok, &s);
@@ -335,14 +382,18 @@ fn run() -> Result<u8, (u8, String)> {
     } else {
         let card = {
             let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
+            let cpus = plan.audio.clone();
             std::thread::spawn(move || {
+                pin("card", &cpus);
                 run_playback_card(&card_config, consumer, target, &m, &ok, &s, priority)
             })
         };
         let grid = {
             let (m, ok, s) = (metrics.clone(), card_ok.clone(), stop.clone());
             let delay = config.playback_delay as usize;
+            let cpus = plan.audio.clone();
             std::thread::spawn(move || {
+                pin("player", &cpus);
                 raise_priority("player", priority, &m);
                 let player = BlockPlayer::new(producer, capacity, channels, commit, target, period);
                 run_player(
@@ -407,6 +458,15 @@ fn run() -> Result<u8, (u8, String)> {
     } else {
         0
     })
+}
+
+/// Pin the calling thread to `cpus` (nothing to do for an empty list).
+fn pin(name: &str, cpus: &[usize]) {
+    if !cpus.is_empty() {
+        if let Err(e) = rt::set_current_thread_cpus(cpus) {
+            tracing::warn!("{name} thread: pinning to {cpus:?} failed: {e}");
+        }
+    }
 }
 
 /// Give the calling thread SCHED_FIFO when asked for (logs and goes on if it fails).

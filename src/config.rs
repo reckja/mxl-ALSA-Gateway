@@ -58,6 +58,8 @@ pub struct Config {
     pub cleanup_on_exit: bool,
     pub shutdown_timeout: Duration,
     pub rt_priority: Option<u8>,
+    /// Pin the audio threads to their own CPUs of the process's mask (`GATEWAY_CPU_PINNING`).
+    pub cpu_pinning: bool,
 }
 
 impl Config {
@@ -177,6 +179,13 @@ impl Config {
             Some(_) => Some(number("GATEWAY_RT_PRIORITY", 0, 1, 49)? as u8),
         };
 
+        let cpu_pinning = !matches!(
+            get("GATEWAY_CPU_PINNING")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("off" | "0" | "false" | "no")
+        );
+
         let config = Config {
             alsa_device,
             direction,
@@ -206,6 +215,7 @@ impl Config {
             cleanup_on_exit: flag("MXL_CLEANUP_ON_EXIT", false)?,
             shutdown_timeout: Duration::from_secs(number("SHUTDOWN_TIMEOUT_S", 10, 1, 600)?),
             rt_priority,
+            cpu_pinning,
         };
         config.check()?;
         Ok(config)
@@ -297,6 +307,7 @@ mod tests {
         assert_eq!(c.web_port, DEFAULT_WEB_PORT);
         assert_eq!(c.history_ns, 200_000_000);
         assert_eq!(c.rt_priority, None);
+        assert!(c.cpu_pinning);
         assert_eq!(c.format, None);
         assert_eq!(c.nmos_seed, "hw:CARD=Example,DEV=0");
         assert!(!c.cleanup_on_exit);
