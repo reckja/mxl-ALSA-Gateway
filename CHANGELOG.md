@@ -5,6 +5,24 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-31
+
+### Fixed
+- Playback never started on a USB card (millions of xruns, one core at 100 %): the start threshold
+  was one period (1 ms in hand). It is now the buffer less one period; the first periods are silence.
+- The brake after xruns did not work when writes and xruns alternate: the count is reset only after
+  a second without an xrun.
+- The warning "running without real-time priority" appeared although the `rtprio` limit of the
+  container allowed `SCHED_FIFO`; now only a thread that really gets none warns.
+
+### Changed
+- `ALSA_PERIODS` defaults to 4; playback with fewer than 4 is an invalid setting (exit 78).
+- The read delay keeps 1 ms more distance to the end of what the flow keeps.
+
+### Added
+- `card_running` in `/readyz` and in the metrics: 0 while the card is not open or keeps failing
+  with xruns. `ready` still does not depend on the card.
+
 ## [0.1.3] - 2026-12-30
 
 ### Changed
