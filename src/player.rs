@@ -230,6 +230,13 @@ pub fn read_ports(
                     .readable_span()
                     .saturating_sub(config.commit + 3 + READ_MARGIN);
                 port.delay = wanted.min(most);
+                tracing::info!(
+                    "receiver on channels {:?}: read delay {} samples ({:.1} ms), the source needs at least {}",
+                    port.channels,
+                    port.delay,
+                    port.delay as f64 / 48.0,
+                    source.required_delay()
+                );
                 if port.delay < wanted {
                     tracing::warn!(
                         "receiver on channels {:?}: the flow keeps only {} samples for readers; the delay is {} instead of {wanted}",

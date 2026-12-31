@@ -68,7 +68,7 @@ a restart.
 | `COMMIT_SAMPLES` | `48` | Samples per MXL commit, also `maxCommitBatchSizeHint` and `maxSyncBatchSizeHint` (1 to 4800). 48 samples are 1 ms. |
 | `CHANNEL_GROUPS` | all channels in one group | Channel count of each flow, for example `2,2,4`. Each group has 1 to 64 channels; the sum MUST NOT exceed `ALSA_CHANNELS`. More than 64 channels need this setting. |
 | `FIFO_TARGET_SAMPLES` | `COMMIT_SAMPLES + ALSA_PERIOD_FRAMES` | Target fill of the elastic buffer (section 6). |
-| `PLAYBACK_DELAY_SAMPLES` | `480` (10 ms) | Playback only: the least delay behind the TAI clock at which the flows are read (`COMMIT_SAMPLES` to 48000). Per source it is raised to twice its `maxCommitBatchSizeHint` plus 48 samples. Limited to half the flow's ring (what MXL lets readers use); a warning is logged once. A source on another host needs more, about 2880 (60 ms). |
+| `PLAYBACK_DELAY_SAMPLES` | `480` (10 ms) | Playback only: the least delay behind the TAI clock at which the flows are read (`COMMIT_SAMPLES` to 48000). Per source it is raised to twice its `maxCommitBatchSizeHint` plus 48 samples. Limited to half the flow's ring (what MXL lets readers use); a warning is logged once. A source on another host needs more, about 2880 (60 ms). Hardware test with a USB card and a loop cable (round trip MXL, card, cable, card, MXL): 25.6 ms with 480, 18.7 ms with 144, no xruns in 10 minutes; the gateway raises the delay to 240 for a source with blocks of 96. |
 | `STATE_DIR` | `/config` | The only directory the gateway writes besides its MXL domain. |
 | `WEB_PORT` | `8220` | Port of `/livez`, `/readyz` and `/metrics`. **Proposal (D2).** |
 | `NMOS_PORT` | `3362` | Port of the NMOS node (the NMOS WebSocket uses `NMOS_PORT + 1`). **Proposal (D2).** |

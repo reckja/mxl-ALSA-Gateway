@@ -67,6 +67,8 @@ pub struct Card {
     pcm: PCM,
     pub format: SampleFormat,
     pub period: usize,
+    /// The ALSA buffer the card gave, in frames.
+    pub buffer: usize,
     pub channels: usize,
 }
 
@@ -196,10 +198,19 @@ impl Card {
             pcm.start()
                 .map_err(|e| classify(format!("start: {e}"), &e))?;
         }
+        if period != config.period_frames as usize || buffer != period * config.periods as usize {
+            tracing::warn!(
+                "{}: the card gives a period of {period} frames and a buffer of {buffer}, not the {} and {} asked for (ALSA_PERIOD_FRAMES x ALSA_PERIODS)",
+                config.device,
+                config.period_frames,
+                config.period_frames * config.periods
+            );
+        }
         Ok(Self {
             pcm,
             format: chosen.unwrap_or(SampleFormat::S32Le),
             period,
+            buffer,
             channels: config.channels as usize,
         })
     }
