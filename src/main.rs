@@ -134,14 +134,17 @@ fn run() -> Result<u8, (u8, String)> {
         periods: config.periods,
     };
     let mut period = config.period_frames as usize;
+    let mut alsa_buffer = period * config.periods as usize;
     match Card::open(&card_config) {
         Ok(card) => {
             period = card.period;
+            alsa_buffer = card.buffer;
             tracing::info!(
-                "card probe: {} ch, {}, period {} frames",
+                "card probe: {} ch, {}, period {} frames, buffer {} frames",
                 card.channels,
                 card.format.name(),
-                card.period
+                card.period,
+                card.buffer
             );
         }
         Err(OpenError::Config(e)) => {
@@ -343,7 +346,16 @@ fn run() -> Result<u8, (u8, String)> {
 
     // card thread and the thread on the commit grid
     let target = config.fifo_target.map_or(commit + period, |t| t as usize);
-    let alsa_buffer = period * config.periods as usize;
+    if target < commit + period && capture {
+        tracing::warn!(
+            "FIFO_TARGET_SAMPLES {target} is below COMMIT_SAMPLES + the card's period ({}): expect underruns and gaps in the recording",
+            commit + period
+        );
+    } else if target < period {
+        tracing::warn!(
+            "FIFO_TARGET_SAMPLES {target} is below the card's period ({period}): expect underruns"
+        );
+    }
     metrics.latency_fixed_frames.store(
         if capture {
             period as u64

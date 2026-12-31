@@ -5,6 +5,21 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-31
+
+### Added
+- Warning when the card gives another period or buffer than `ALSA_PERIOD_FRAMES` x `ALSA_PERIODS`
+  (a USB card often cannot do less than 48 frames); the probe log names the buffer, and the latency
+  estimate uses the buffer the card really gave.
+- Warning when `FIFO_TARGET_SAMPLES` is below `COMMIT_SAMPLES` plus the period the card really
+  gives (capture: gaps in the recording) or below that period (playback).
+- Log line with the effective read delay of each connection, and the metric `read_delay_frames`.
+
+### Documented
+- Hardware test (USB card, loop cable): 25.6 ms round trip with the defaults, 18.7 ms with
+  `PLAYBACK_DELAY_SAMPLES=144`, no xruns or underruns in 10 minutes. For a source on the same host
+  that writes blocks of 48 samples, 144 is recommended; the default stays 480.
+
 ## [0.1.4] - 2026-12-31
 
 ### Fixed

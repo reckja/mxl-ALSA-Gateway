@@ -184,6 +184,12 @@ impl Metrics {
         );
         line("xruns_total", "counter", "ALSA xruns", g(&self.xruns));
         line(
+            "read_delay_frames",
+            "gauge",
+            "Playback: the largest read delay of the connected sources in frames (the set delay, or the higher one a source needs); the set delay while none is connected",
+            g(&self.read_delay_frames),
+        );
+        line(
             "latency_estimate_frames",
             "gauge",
             "Estimated delay between the card and the MXL index in frames at 48 kHz: capture is one card period plus the buffer fill, playback the largest read delay of the connected sources plus the buffer fill plus the ALSA buffer. Not measured; USB and converter delays are not included",
@@ -280,6 +286,7 @@ mod tests {
         assert!(text.contains("mxl_alsa_gateway_errors_total{cause=\"xrun\"} 3"));
         assert!(text.contains("mxl_alsa_gateway_errors_total{cause=\"underrun\"} 2"));
         assert!(text.contains("mxl_alsa_gateway_latency_estimate_frames 144"));
+        assert!(text.contains("mxl_alsa_gateway_read_delay_frames 48"));
         assert!(text.contains("mxl_alsa_gateway_build_info{version="));
     }
 

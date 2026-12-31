@@ -49,7 +49,7 @@ important ones:
 | `COMMIT_SAMPLES` | samples per MXL commit (default 48 = 1 ms) |
 | `ALSA_PERIOD_FRAMES` | ALSA period size (default 48) |
 | `ALSA_PERIODS` | periods in the ALSA buffer (default 4; playback needs at least 4, a USB card with 2 gave xruns) |
-| `PLAYBACK_DELAY_SAMPLES` | playback: how far behind the clock the flows are read (default 480, raised per source to its commit size, at most what the flow keeps for readers; **use about 2880 for a source on another host**) |
+| `PLAYBACK_DELAY_SAMPLES` | playback: how far behind the clock the flows are read (default 480, raised per source to its commit size, at most what the flow keeps for readers; **about 144 for a source on the same host that writes blocks of 48 samples, about 2880 for a source on another host**) |
 | `GATEWAY_RT_PRIORITY` | real-time priority 1 to 49 (default off) |
 | `GATEWAY_CPU_PINNING` | audio threads on their own CPUs (default off; switch on where the container has CPUs of its own) |
 
