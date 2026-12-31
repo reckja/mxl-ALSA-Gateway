@@ -205,6 +205,9 @@ pub struct PlayerConfig {
 
 const ONE_SECOND: u64 = NANOS;
 
+/// Samples kept between the oldest sample read and the end of what the flow keeps (1 ms).
+const READ_MARGIN: usize = 48;
+
 /// Blocks without data before a source is opened again (1 ms blocks: about a second).
 const RECONNECT_AFTER_BLOCKS: u32 = 1000;
 
@@ -223,7 +226,9 @@ pub fn read_ports(
                 // a source with big blocks needs a bigger delay (and a remote one more still)
                 let wanted = config.delay.max(source.required_delay());
                 // the block and the interpolation margin must lie inside what the flow keeps
-                let most = source.readable_span().saturating_sub(config.commit + 3);
+                let most = source
+                    .readable_span()
+                    .saturating_sub(config.commit + 3 + READ_MARGIN);
                 port.delay = wanted.min(most);
                 if port.delay < wanted {
                     tracing::warn!(
@@ -416,8 +421,8 @@ mod tests {
         let m = Metrics::default();
         tx.send(Some(Box::new(Short))).unwrap();
         read_ports(&mut ports, &mut player, 100_000, &config, &m);
-        assert_eq!(ports[0].delay, 1000 - 48 - 3);
-        assert_eq!(m.read_delay_frames.load(Relaxed), 949);
+        assert_eq!(ports[0].delay, 1000 - 48 - 3 - READ_MARGIN);
+        assert_eq!(m.read_delay_frames.load(Relaxed), 901);
     }
 
     #[test]

@@ -135,7 +135,7 @@ impl Config {
             })?),
         };
         let period_frames = number("ALSA_PERIOD_FRAMES", 48, 8, 8192)? as u32;
-        let periods = number("ALSA_PERIODS", 2, 2, 16)? as u32;
+        let periods = number("ALSA_PERIODS", 4, 2, 16)? as u32;
         let commit_samples =
             number("COMMIT_SAMPLES", u64::from(DEFAULT_COMMIT_SAMPLES), 1, 4800)? as u32;
         let groups = match get("CHANNEL_GROUPS") {
@@ -238,6 +238,14 @@ impl Config {
                 self.fifo_target_samples()
             ));
         }
+        // A playback card starts when its buffer is full but for one period; with fewer
+        // than 4 periods that is a start with almost nothing in hand (hardware test).
+        if self.direction == Direction::Playback && self.periods < 4 {
+            return Err(format!(
+                "ALSA_PERIODS: {} is too few for playback; use 4 or more",
+                self.periods
+            ));
+        }
         // A reader may look back at most half of the history (SPECIFICATION.md 4).
         let needed_ns = u64::from(self.commit_samples) * 2 * 1_000_000_000 / 48_000;
         if self.history_ns < needed_ns {
@@ -304,7 +312,7 @@ mod tests {
         assert_eq!(c.groups, vec![8]);
         assert_eq!(c.commit_samples, 48);
         assert_eq!(c.period_frames, 48);
-        assert_eq!(c.periods, 2);
+        assert_eq!(c.periods, 4);
         assert_eq!(c.fifo_target_samples(), 96);
         assert_eq!(c.web_port, DEFAULT_WEB_PORT);
         assert_eq!(c.history_ns, 200_000_000);
@@ -324,6 +332,16 @@ mod tests {
         assert!(with(&[("GATEWAY_CPU_PINNING", "on")]).unwrap().cpu_pinning);
         assert!(!with(&[("GATEWAY_CPU_PINNING", "off")]).unwrap().cpu_pinning);
         assert!(with(&[("GATEWAY_CPU_PINNING", "maybe")]).is_err());
+    }
+
+    #[test]
+    fn playback_needs_four_periods() {
+        let play = [("ALSA_DIRECTION", "playback")];
+        assert!(with(&play).is_ok(), "the default is 4");
+        let e = with(&[play[0], ("ALSA_PERIODS", "2")]).unwrap_err();
+        assert!(e.contains("ALSA_PERIODS"), "{e}");
+        assert!(with(&[play[0], ("ALSA_PERIODS", "4")]).is_ok());
+        assert!(with(&[("ALSA_PERIODS", "2")]).is_ok(), "capture may use 2");
     }
 
     fn with(extra: &[(&str, &str)]) -> Result<Config, String> {

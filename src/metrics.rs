@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 #[derive(Default)]
 pub struct Metrics {
     pub card_open: AtomicBool,
+    /// The card keeps failing (xruns in a row): open, but not playing or recording.
+    pub card_stalled: AtomicBool,
     pub flows_ready: AtomicBool,
     pub clock_ok: AtomicBool,
     /// The NMOS node is registered, or no registry is required.
@@ -52,6 +54,7 @@ impl Metrics {
     /// the text and the metrics: a missing card must not take the pod's web access away.
     pub fn readiness(&self) -> (bool, String) {
         let card = self.card_open.load(Relaxed);
+        let running = card && !self.card_stalled.load(Relaxed);
         let flows = self.flows_ready.load(Relaxed);
         let clock = self.clock_ok.load(Relaxed);
         let nmos = self.nmos_ok.load(Relaxed);
@@ -59,7 +62,7 @@ impl Metrics {
         (
             ready,
             format!(
-                "{{\"ready\":{ready},\"card_open\":{card},\"flows\":{flows},\"clock_ok\":{clock},\"registered\":{nmos},\"tai_offset_s\":{}}}\n",
+                "{{\"ready\":{ready},\"card_open\":{card},\"card_running\":{running},\"flows\":{flows},\"clock_ok\":{clock},\"registered\":{nmos},\"tai_offset_s\":{}}}\n",
                 self.tai_offset_s.load(Relaxed)
             ),
         )
@@ -124,6 +127,12 @@ impl Metrics {
             "gauge",
             "1 while the sound card is open",
             b(&self.card_open),
+        );
+        line(
+            "card_running",
+            "gauge",
+            "1 while the open card is running; 0 when it has not been opened or keeps failing with xruns",
+            i64::from(self.card_open.load(Relaxed) && !self.card_stalled.load(Relaxed)),
         );
         line(
             "flows_ready",
@@ -247,6 +256,7 @@ mod tests {
         let (ready, text) = m.readiness();
         assert!(ready);
         assert!(text.contains("\"card_open\":false"));
+        assert!(text.contains("\"card_running\":false"));
     }
 
     #[test]
