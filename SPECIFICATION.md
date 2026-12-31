@@ -64,7 +64,7 @@ a restart.
 | `ALSA_CHANNELS` | required | Number of channels of the device in this direction (1 to 256). |
 | `ALSA_FORMAT` | `auto` | `auto`, `s16le`, `s24_3le` or `s32le`. |
 | `ALSA_PERIOD_FRAMES` | `48` | ALSA period size in frames (8 to 8192). |
-| `ALSA_PERIODS` | `2` | Periods in the ALSA buffer (2 to 16). |
+| `ALSA_PERIODS` | `4` | Periods in the ALSA buffer (2 to 16; playback at least 4). A playback card starts when the buffer is full but for one period, the first periods are silence. Hardware test: 2 periods gave xruns on a USB card, 4 gave none in an hour. |
 | `COMMIT_SAMPLES` | `48` | Samples per MXL commit, also `maxCommitBatchSizeHint` and `maxSyncBatchSizeHint` (1 to 4800). 48 samples are 1 ms. |
 | `CHANNEL_GROUPS` | all channels in one group | Channel count of each flow, for example `2,2,4`. Each group has 1 to 64 channels; the sum MUST NOT exceed `ALSA_CHANNELS`. More than 64 channels need this setting. |
 | `FIFO_TARGET_SAMPLES` | `COMMIT_SAMPLES + ALSA_PERIOD_FRAMES` | Target fill of the elastic buffer (section 6). |
@@ -235,7 +235,7 @@ at start (exit code 78). No resampling to other rates is done.
 - `/readyz`: 200 when the API is up, the flows exist and, with a registry
   configured, the registry was reached once. The card, the clock and the current
   registration are in the text and in the metrics only: a missing card or a
-  registry outage must not take the pod's web access away.
+  registry outage must not take the pod's web access away. `card_running` is false while the card is not open or keeps failing with xruns.
 - `/metrics`: Prometheus text on `WEB_PORT`, prefix `mxl_alsa_gateway_`
   (**Proposal, D4**). At least: state, buffer fill, late blocks, xruns, errors by
   cause, learned drift in ppm, corrections, real-time on/off, time trusted.

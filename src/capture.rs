@@ -16,6 +16,43 @@ use crate::convert::{decode_interleaved, SampleFormat};
 use crate::engine::nap;
 use crate::metrics::Metrics;
 
+/// Slows a card down that keeps failing. Successful writes in between do not count as
+/// recovery (a card that alternates success and xrun is not running): the count is
+/// reset after a second without an xrun.
+struct Backoff {
+    in_a_row: u32,
+    last_xrun: Option<std::time::Instant>,
+}
+
+impl Backoff {
+    fn new() -> Self {
+        Self {
+            in_a_row: 0,
+            last_xrun: None,
+        }
+    }
+
+    fn ok(&mut self, metrics: &Metrics) {
+        if self
+            .last_xrun
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(1))
+        {
+            self.in_a_row = 0;
+            self.last_xrun = None;
+            metrics.card_stalled.store(false, Relaxed);
+        }
+    }
+
+    fn xrun(&mut self, metrics: &Metrics) {
+        self.in_a_row += 1;
+        self.last_xrun = Some(std::time::Instant::now());
+        if self.in_a_row > 3 {
+            metrics.card_stalled.store(true, Relaxed);
+            nap(5);
+        }
+    }
+}
+
 pub struct CardConfig {
     pub device: String,
     pub direction: Direction,
@@ -90,6 +127,7 @@ impl Card {
         };
         let mut chosen = None;
         let period;
+        let buffer;
         {
             let hwp = HwParams::any(&pcm).map_err(|e| classify(format!("hw params: {e}"), &e))?;
             hwp.set_access(Access::RWInterleaved)
@@ -120,6 +158,10 @@ impl Card {
                 .get_period_size()
                 .map_err(|e| classify(format!("read period size: {e}"), &e))?
                 as usize;
+            buffer = hwp
+                .get_buffer_size()
+                .map_err(|e| classify(format!("read buffer size: {e}"), &e))?
+                as usize;
             let rate = hwp
                 .get_rate()
                 .map_err(|e| classify(format!("read rate: {e}"), &e))?;
@@ -136,10 +178,12 @@ impl Card {
                 .map_err(|e| classify(format!("sw params: {e}"), &e))?;
             swp.set_avail_min(period as i64)
                 .map_err(|e| classify(format!("avail min: {e}"), &e))?;
-            // capture starts at once; playback starts when the first period is written
+            // capture starts at once; playback starts when the buffer is full but for one
+            // period, so the card never starts with less than it can bridge (the first
+            // periods are silence, written without waiting)
             let threshold = match config.direction {
                 Direction::Capture => 1,
-                Direction::Playback => period as i64,
+                Direction::Playback => buffer.saturating_sub(period).max(period) as i64,
             };
             swp.set_start_threshold(threshold)
                 .map_err(|e| classify(format!("start threshold: {e}"), &e))?;
@@ -205,6 +249,7 @@ pub fn run_card(
             card.format.name(),
             card.period
         );
+        metrics.card_stalled.store(false, Relaxed);
         metrics.card_open.store(true, Relaxed);
         card_ok.store(true, Relaxed);
         read_loop(&card, &mut fifo, metrics, stop);
@@ -223,7 +268,7 @@ fn read_loop(card: &Card, fifo: &mut rtrb::Producer<f32>, metrics: &Metrics, sto
     let bytes = card.format.bytes();
     let mut raw = vec![0u8; card.period * card.channels * bytes];
     let mut samples = vec![0.0f32; card.period * card.channels];
-    let mut xruns_in_a_row = 0u32;
+    let mut backoff = Backoff::new();
     while !stop.load(Relaxed) {
         // wake up at least every 100 ms, so a stop request is seen
         if !matches!(card.pcm.wait(Some(100)), Ok(true))
@@ -233,7 +278,7 @@ fn read_loop(card: &Card, fifo: &mut rtrb::Producer<f32>, metrics: &Metrics, sto
         }
         match io.readi(&mut raw) {
             Ok(frames) => {
-                xruns_in_a_row = 0;
+                backoff.ok(metrics);
                 let n = frames * card.channels;
                 let Ok(count) = decode_interleaved(card.format, &raw[..n * bytes], &mut samples)
                 else {
@@ -261,10 +306,7 @@ fn read_loop(card: &Card, fifo: &mut rtrb::Producer<f32>, metrics: &Metrics, sto
                     let _ = card.pcm.start();
                     if errno != EINTR {
                         // back off when the driver keeps failing
-                        xruns_in_a_row += 1;
-                        if xruns_in_a_row > 3 {
-                            nap(5);
-                        }
+                        backoff.xrun(metrics);
                     }
                 } else {
                     return;
@@ -326,6 +368,7 @@ pub fn run_playback_card(
         if let Ok(chunk) = fifo.read_chunk(n) {
             chunk.commit_all();
         }
+        metrics.card_stalled.store(false, Relaxed);
         metrics.card_open.store(true, Relaxed);
         card_ok.store(true, Relaxed);
         write_loop(&card, &mut fifo, target, metrics, stop);
@@ -352,7 +395,7 @@ fn write_loop(
     let mut raw = vec![0u8; samples_per_period * bytes];
     let mut period = vec![0.0f32; samples_per_period];
     let mut primed = false;
-    let mut xruns_in_a_row = 0u32;
+    let mut backoff = Backoff::new();
     while !stop.load(Relaxed) {
         // wake up at least every 100 ms, so a stop request is seen
         if !matches!(card.pcm.wait(Some(100)), Ok(true))
@@ -384,7 +427,7 @@ fn write_loop(
             continue;
         }
         match io.writei(&raw) {
-            Ok(_) => xruns_in_a_row = 0,
+            Ok(_) => backoff.ok(metrics),
             Err(e) => {
                 const EINTR: i32 = 4;
                 const EPIPE: i32 = 32;
@@ -397,15 +440,35 @@ fn write_loop(
                         primed = false;
                     }
                     if errno != EINTR {
-                        xruns_in_a_row += 1;
-                        if xruns_in_a_row > 3 {
-                            nap(5);
-                        }
+                        backoff.xrun(metrics);
                     }
                 } else {
                     return;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[test]
+    fn a_card_that_alternates_success_and_xrun_stays_stalled_until_a_quiet_second() {
+        let m = Metrics::default();
+        let mut b = Backoff::new();
+        for _ in 0..4 {
+            b.xrun(&m);
+            b.ok(&m);
+        }
+        assert!(
+            m.card_stalled.load(Relaxed),
+            "successes in between do not reset it"
+        );
+        b.last_xrun = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        b.ok(&m);
+        assert!(!m.card_stalled.load(Relaxed));
+        assert_eq!(b.in_a_row, 0);
     }
 }

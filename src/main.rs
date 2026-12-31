@@ -112,8 +112,12 @@ fn run() -> Result<u8, (u8, String)> {
     if let Some(priority) = config.rt_priority {
         match rt::raise_sys_nice() {
             Ok(rt::Raise::Already | rt::Raise::Raised) => {}
+            // Without the capability the limit `rtprio` of the container may still allow
+            // it: each thread warns when it really gets no priority.
             Ok(rt::Raise::NotPermitted) => {
-                tracing::warn!("GATEWAY_RT_PRIORITY={priority} but CAP_SYS_NICE is not available; running without real-time priority");
+                tracing::info!(
+                    "GATEWAY_RT_PRIORITY={priority}: no CAP_SYS_NICE, relying on the rtprio limit"
+                );
             }
             Err(e) => tracing::warn!("capability check failed: {e}"),
         }
