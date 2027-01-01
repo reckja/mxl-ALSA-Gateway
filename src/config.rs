@@ -60,6 +60,12 @@ pub struct Config {
     pub rt_priority: Option<u8>,
     /// Pin the audio threads to their own CPUs of the process's mask (`GATEWAY_CPU_PINNING`).
     pub cpu_pinning: bool,
+    /// What the web page and the REST API may do with the card's mixer (`GATEWAY_CONTROLS`).
+    pub controls_mode: crate::controls::Mode,
+    /// Phantom power may be switched (`GATEWAY_CONTROLS_PHANTOM`, needs `rw`).
+    pub controls_phantom: bool,
+    /// The control device of the card (`GATEWAY_CONTROLS_DEVICE`); default from `ALSA_DEVICE`.
+    pub controls_device: Option<String>,
 }
 
 impl Config {
@@ -188,6 +194,33 @@ impl Config {
             },
         };
 
+        let controls_mode = match get("GATEWAY_CONTROLS")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("" | "ro" | "read-only") => crate::controls::Mode::ReadOnly,
+            Some("off") => crate::controls::Mode::Off,
+            Some("rw") => crate::controls::Mode::ReadWrite,
+            Some(other) => {
+                return Err(format!("GATEWAY_CONTROLS: '{other}' is not off, ro or rw"));
+            }
+        };
+        let controls_phantom = match get("GATEWAY_CONTROLS_PHANTOM")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("" | "off" | "0" | "false" | "no") => false,
+            Some("on" | "1" | "true" | "yes") => true,
+            Some(other) => {
+                return Err(format!(
+                    "GATEWAY_CONTROLS_PHANTOM: '{other}' is not on or off"
+                ));
+            }
+        };
+        let controls_device = get("GATEWAY_CONTROLS_DEVICE")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
         let config = Config {
             alsa_device,
             direction,
@@ -218,6 +251,9 @@ impl Config {
             shutdown_timeout: Duration::from_secs(number("SHUTDOWN_TIMEOUT_S", 10, 1, 600)?),
             rt_priority,
             cpu_pinning,
+            controls_mode,
+            controls_phantom,
+            controls_device,
         };
         config.check()?;
         Ok(config)
@@ -318,6 +354,8 @@ mod tests {
         assert_eq!(c.history_ns, 200_000_000);
         assert_eq!(c.rt_priority, None);
         assert!(!c.cpu_pinning);
+        assert_eq!(c.controls_mode, crate::controls::Mode::ReadOnly);
+        assert!(!c.controls_phantom);
         assert_eq!(c.format, None);
         assert_eq!(c.nmos_seed, "hw:CARD=Example,DEV=0");
         assert!(!c.cleanup_on_exit);
@@ -342,6 +380,28 @@ mod tests {
         assert!(e.contains("ALSA_PERIODS"), "{e}");
         assert!(with(&[play[0], ("ALSA_PERIODS", "4")]).is_ok());
         assert!(with(&[("ALSA_PERIODS", "2")]).is_ok(), "capture may use 2");
+    }
+
+    #[test]
+    fn the_controls_are_read_only_unless_asked_and_phantom_is_a_separate_switch() {
+        use crate::controls::Mode;
+        assert_eq!(
+            with(&[("GATEWAY_CONTROLS", "rw")]).unwrap().controls_mode,
+            Mode::ReadWrite
+        );
+        assert_eq!(
+            with(&[("GATEWAY_CONTROLS", "off")]).unwrap().controls_mode,
+            Mode::Off
+        );
+        assert!(with(&[("GATEWAY_CONTROLS", "write")]).is_err());
+        assert!(
+            with(&[("GATEWAY_CONTROLS_PHANTOM", "on")])
+                .unwrap()
+                .controls_phantom
+        );
+        assert!(with(&[("GATEWAY_CONTROLS_PHANTOM", "yes please")]).is_err());
+        let c = with(&[("GATEWAY_CONTROLS_DEVICE", "hw:CARD=Other")]).unwrap();
+        assert_eq!(c.controls_device.as_deref(), Some("hw:CARD=Other"));
     }
 
     fn with(extra: &[(&str, &str)]) -> Result<Config, String> {

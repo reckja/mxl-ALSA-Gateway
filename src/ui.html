@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ALSA Gateway controls</title>
+<style>
+:root{--bg:#fafafa;--card:#fff;--line:#e4e4e7;--ink:#18181b;--mute:#71717a;--acc:#18181b;--warn:#dc2626;--lcd:#eef2e6;--lcd-ink:#2f3a1f}
+@media (prefers-color-scheme:dark){:root{--bg:#09090b;--card:#111113;--line:#27272a;--ink:#fafafa;--mute:#a1a1aa;--acc:#fafafa;--warn:#f87171;--lcd:#1c2414;--lcd-ink:#b7d08a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;padding:20px 24px 8px}
+h1{font-size:16px;font-weight:600;margin:0;letter-spacing:-.01em}
+.sub{color:var(--mute);font-size:12px}
+.banner{margin:8px 24px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--mute);font-size:12px}
+.banner.err{color:var(--warn);border-color:var(--warn)}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;padding:12px 24px 32px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;display:flex;flex-direction:column;align-items:center;gap:10px}
+.card h2{font-size:12px;font-weight:500;margin:0;text-align:center;min-height:2.8em;display:flex;align-items:center}
+.tag{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
+.lcd{font:500 13px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--lcd);color:var(--lcd-ink);border-radius:6px;padding:3px 8px;min-width:78px;text-align:center}
+.knobs{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.knob{display:flex;flex-direction:column;align-items:center;gap:6px}
+svg.k{width:72px;height:72px;cursor:ns-resize;touch-action:none;outline:none;border-radius:50%}
+svg.k:focus-visible{box-shadow:0 0 0 2px var(--acc)}
+svg.k.off{cursor:default;opacity:.55}
+.k .track{stroke:var(--line)}.k .val{stroke:var(--acc)}.k .dot{fill:var(--acc)}.k .face{fill:var(--bg);stroke:var(--line)}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:8px 14px;cursor:pointer;min-width:84px}
+button:disabled{opacity:.5;cursor:default}
+button.on{background:var(--acc);color:var(--bg);border-color:var(--acc)}
+button.on.phantom{background:var(--warn);border-color:var(--warn);color:#fff}
+button.ghost{min-width:0;padding:5px 10px;font-size:12px}
+.confirm{display:flex;flex-direction:column;gap:6px;align-items:center;font-size:12px;color:var(--warn);text-align:center}
+.confirm div{display:flex;gap:6px}
+</style>
+</head>
+<body>
+<header><h1>ALSA Gateway controls</h1><span class="sub" id="card"></span></header>
+<div class="banner" id="banner" hidden></div>
+<main id="main"></main>
+<script>
+"use strict";
+const main = document.getElementById("main"), banner = document.getElementById("banner");
+let state = null, busy = 0, pending = null;
+const T = {};
+
+function say(text, err) { banner.hidden = !text; banner.textContent = text || ""; banner.className = "banner" + (err ? " err" : ""); }
+
+async function load() {
+  if (busy) return;
+  try {
+    const r = await fetch("/api/controls", {cache: "no-store"});
+    const j = await r.json();
+    if (!r.ok) { say(j.error || "no controls", true); return; }
+    state = j;
+    document.getElementById("card").textContent = j.card;
+    say(j.write ? (j.phantom ? "" : "Phantom power is locked (GATEWAY_CONTROLS_PHANTOM).")
+                : "Read-only. Set GATEWAY_CONTROLS=rw to change controls.");
+    render();
+  } catch (e) { say("The gateway does not answer.", true); }
+}
+
+async function send(c, values, confirm) {
+  const body = {id: c.id, values};
+  if (confirm) body.confirm = true;
+  const r = await fetch("/api/controls", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const j = await r.json();
+  if (!r.ok) { say(j.error || "refused", true); return null; }
+  Object.assign(c, j); return j;
+}
+
+function fmt(c, v) {
+  if (c.db_min != null && c.db_max != null && c.max > c.min) {
+    const db = c.db_min + (c.db_max - c.db_min) * (v - c.min) / (c.max - c.min);
+    return (db >= 0 ? "+" : "") + db.toFixed(1) + " dB";
+  }
+  return String(v);
+}
+
+function arc(cx, cy, r, a0, a1) {
+  const p = a => [cx + r * Math.sin(a), cy - r * Math.cos(a)];
+  const [x0, y0] = p(a0), [x1, y1] = p(a1);
+  return `M${x0} ${y0} A${r} ${r} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${x1} ${y1}`;
+}
+
+function knob(c, ch, write) {
+  const wrap = document.createElement("div"); wrap.className = "knob";
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 72 72"); svg.setAttribute("class", "k" + (write ? "" : " off"));
+  svg.setAttribute("role", "slider"); svg.tabIndex = write ? 0 : -1;
+  const A0 = -2.35, A1 = 2.35;
+  const track = document.createElementNS(NS, "path"), val = document.createElementNS(NS, "path");
+  const face = document.createElementNS(NS, "circle"), dot = document.createElementNS(NS, "circle");
+  track.setAttribute("d", arc(36, 36, 30, A0, A1)); track.setAttribute("class", "track");
+  val.setAttribute("class", "val");
+  for (const p of [track, val]) { p.setAttribute("fill", "none"); p.setAttribute("stroke-width", "4"); p.setAttribute("stroke-linecap", "round"); }
+  face.setAttribute("cx", 36); face.setAttribute("cy", 36); face.setAttribute("r", 22); face.setAttribute("class", "face");
+  dot.setAttribute("r", 2.5); dot.setAttribute("class", "dot");
+  svg.append(track, val, face, dot);
+  const lcd = document.createElement("div"); lcd.className = "lcd";
+  const names = ch.map(i => c.channels[i]).join(" + ");
+  let v = c.values[ch[0]];
+  const draw = () => {
+    const f = (v - c.min) / (c.max - c.min), a = A0 + (A1 - A0) * f;
+    val.setAttribute("d", f > 0 ? arc(36, 36, 30, A0, a) : "");
+    dot.setAttribute("cx", 36 + 14 * Math.sin(a)); dot.setAttribute("cy", 36 - 14 * Math.cos(a));
+    lcd.textContent = fmt(c, v);
+    svg.setAttribute("aria-valuemin", c.min); svg.setAttribute("aria-valuemax", c.max);
+    svg.setAttribute("aria-valuenow", v); svg.setAttribute("aria-valuetext", fmt(c, v));
+    svg.setAttribute("aria-label", c.name + (c.channels.length > 1 ? " " + names : ""));
+  };
+  const set = (nv, final) => {
+    nv = Math.max(c.min, Math.min(c.max, Math.round(nv)));
+    if (nv === v && !final) return;
+    v = nv; draw();
+    const key = c.id + ch.join();
+    const go = async () => {
+      const values = c.values.slice(); for (const i of ch) values[i] = v;
+      busy++; try { await send(c, values); } finally { busy--; }
+    };
+    clearTimeout(T[key]); T[key] = setTimeout(go, final ? 0 : 80);
+  };
+  if (write) {
+    let y0 = 0, v0 = 0;
+    svg.addEventListener("pointerdown", e => { svg.setPointerCapture(e.pointerId); y0 = e.clientY; v0 = v; busy++; });
+    svg.addEventListener("pointermove", e => { if (svg.hasPointerCapture(e.pointerId)) set(v0 + (y0 - e.clientY) * (c.max - c.min) / 160, false); });
+    svg.addEventListener("pointerup", e => { svg.releasePointerCapture(e.pointerId); busy--; set(v, true); });
+    svg.addEventListener("wheel", e => { e.preventDefault(); set(v - Math.sign(e.deltaY), true); }, {passive: false});
+    svg.addEventListener("keydown", e => {
+      const step = Math.max(1, Math.round((c.max - c.min) / 50));
+      const d = {ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 5, PageDown: -5}[e.key];
+      if (d) { e.preventDefault(); set(v + d * (Math.abs(d) === 5 ? step : 1), true); }
+      else if (e.key === "Home") set(c.min, true); else if (e.key === "End") set(c.max, true);
+    });
+  }
+  draw(); wrap.append(svg, lcd);
+  if (c.channels.length > 1 && ch.length < c.channels.length) { const t = document.createElement("div"); t.className = "tag"; t.textContent = names; wrap.append(t); }
+  return wrap;
+}
+
+function toggle(c, write) {
+  const box = document.createElement("div"); box.className = "knob";
+  const b = document.createElement("button"); const phantom = c.class === "phantom";
+  const on = () => c.values.every(x => x === 1);
+  const paint = () => { b.className = (on() ? "on " : "") + (phantom ? "phantom" : ""); b.textContent = phantom ? (on() ? "+48 V on" : "+48 V off") : (on() ? "On" : "Off"); b.setAttribute("aria-pressed", on()); };
+  b.disabled = !write || (phantom && !state.phantom); paint();
+  const apply = async confirm => { busy++; try { await send(c, [on() ? 0 : 1], confirm); } finally { busy--; } render(); };
+  b.onclick = () => {
+    if (!phantom) return apply(false);
+    const ask = document.createElement("div"); ask.className = "confirm";
+    ask.innerHTML = "<span></span><div></div>";
+    ask.firstChild.textContent = on() ? "Switch 48 V off?" : "Switch 48 V on? Unplug ribbon microphones first.";
+    const yes = document.createElement("button"), no = document.createElement("button");
+    yes.className = no.className = "ghost"; yes.textContent = "Confirm"; no.textContent = "Cancel";
+    yes.onclick = () => apply(true); no.onclick = () => { ask.remove(); b.hidden = false; busy--; };
+    ask.lastChild.append(no, yes); b.hidden = true; busy++; box.append(ask);
+  };
+  box.append(b); return box;
+}
+
+function render() {
+  if (!state || busy) return;
+  main.replaceChildren();
+  const list = state.controls.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
+  if (!list.length) say("The card has no mixer controls.", false);
+  for (const c of list) {
+    const card = document.createElement("section"); card.className = "card";
+    const h = document.createElement("h2"); h.textContent = c.name;
+    const t = document.createElement("span"); t.className = "tag"; t.textContent = c.direction + (c.class !== "other" ? " · " + c.class : "");
+    card.append(h, t);
+    if (c.kind === "switch") card.append(toggle(c, state.write));
+    else {
+      const same = c.values.every(x => x === c.values[0]);
+      const row = document.createElement("div"); row.className = "knobs";
+      if (same) row.append(knob(c, c.channels.map((_, i) => i), state.write));
+      else c.channels.forEach((_, i) => row.append(knob(c, [i], state.write)));
+      card.append(row);
+    }
+    main.append(card);
+  }
+}
+
+load(); setInterval(load, 2000);
+</script>
+</body>
+</html>

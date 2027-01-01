@@ -260,12 +260,35 @@ state of every rule. Short form of the rules that shape the gateway:
   capability, real time opt-in, CPU pinning within the own mask.
 - V14: release 1.0.0 only when every rule is met or justified as N/A.
 
-## 10. Control of the card (later)
+## 10. Control of the card
 
-Gain, phantom power and similar controls are ALSA mixer controls (`snd_ctl`). What
-a device offers depends on the model and on the driver. Plan: read them in a
-non-real-time thread, show them through the REST API, and offer them through NMOS
-control once the library supports it. The audio path MUST NOT depend on this.
+Gain, phantom power, pad, mute and similar controls are ALSA mixer controls. What a card
+offers depends on the model and on the driver (a class-compliant USB card often has only
+volume and mute; phantom power and pad appear with drivers such as the one for Focusrite
+Scarlett). The audio path MUST NOT depend on this: the controls run on the thread of the
+web server, and the mixer is opened for each request.
+
+- **Setting `GATEWAY_CONTROLS`:** `ro` (default), `rw` or `off`. `ro` shows the values and
+  refuses every write (403). `off` hides the page and the API (404).
+- **Setting `GATEWAY_CONTROLS_PHANTOM`:** `off` (default) or `on`. Phantom power (a control
+  whose name contains `phantom` or `48v`) can only be switched with `rw` and `on`, and
+  every request needs `"confirm": true`.
+- **Setting `GATEWAY_CONTROLS_DEVICE`:** the control device, default derived from
+  `ALSA_DEVICE` (`hw:CARD=Example,DEV=0` gives `hw:CARD=Example`).
+- **`GET /api/controls`:** `{card, write, phantom, controls: [{id, name, direction, kind,
+  class, channels, values, min, max, db_min, db_max}]}`. `kind` is `volume` (integer range,
+  dB range where the driver knows it) or `switch` (0 or 1). `class` is `gain`, `phantom`,
+  `pad`, `mute` or `other` (from the name).
+- **`PUT /api/controls`:** `{"id", "values", "confirm"}`, `Content-Type: application/json`
+  (else 415). `values` has one number per channel, or one for all. A value outside the range
+  is 400. The answer is the control as it is now.
+- **`GET /` and `GET /ui`:** a small web page with knobs and switches for these controls.
+  It has no external resources.
+- Enumerated controls (for example an impedance choice) are not shown yet.
+- NMOS: IS-12 with MS-05-02 (`NcGain`) fits this, but `mxl-nmos` has no IS-12 yet. The API
+  above is built so that such a model can sit on the same controls later.
+- The web port has no login. Anyone who can reach it can read the controls, and with `rw`
+  write them. Keep the port inside the facility network.
 
 ## 11. Deployment
 
