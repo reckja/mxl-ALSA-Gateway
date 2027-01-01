@@ -62,6 +62,14 @@ card (gain, pad, mute, phantom power, whatever the driver offers) and a REST API
 nothing unless you set `GATEWAY_CONTROLS=rw`. There is no login: keep the port inside the
 facility network.
 
+Measured (USB card, loop cable, source on the same host with blocks of 48 samples,
+`PLAYBACK_DELAY_SAMPLES=144`, otherwise the defaults, no real-time priority): 18.7 ms round trip,
+stable over 8 hours, no xruns, no source misses, 3 to 4 % of one core per container. One playback
+underrun in 8 hours came with two late blocks (the thread woke more than 1 ms late); the gap was
+shorter than 3 ms. Whoever wants no gap at all should leave more reserve (a larger
+`FIFO_TARGET_SAMPLES` or a larger `PLAYBACK_DELAY_SAMPLES`). Whether `GATEWAY_RT_PRIORITY` helps
+playback was not measured yet.
+
 Example:
 
 ```sh
