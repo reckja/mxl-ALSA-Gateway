@@ -5,6 +5,9 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+### Documented
+- 8 hour run with `PLAYBACK_DELAY_SAMPLES=144` (README): 18.7 ms, one short underrun with two late blocks.
+
 ## [0.1.6] - 2027-01-01
 
 ### Added
