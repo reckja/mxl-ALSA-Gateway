@@ -104,9 +104,19 @@ fn run() -> Result<u8, (u8, String)> {
             tracing::warn!("CPU pinning of the main thread failed: {e}");
         }
     }
+    let controls = (config.controls_mode != mxl_alsa_gateway::controls::Mode::Off).then(|| {
+        Arc::new(mxl_alsa_gateway::controls::Controls::alsa(
+            config
+                .controls_device
+                .as_deref()
+                .unwrap_or(&config.alsa_device),
+            config.controls_mode,
+            config.controls_phantom,
+        ))
+    });
     let web = {
         let (m, s) = (metrics.clone(), stop.clone());
-        std::thread::spawn(move || mxl_alsa_gateway::http::serve(listener, m, s))
+        std::thread::spawn(move || mxl_alsa_gateway::http::serve(listener, m, s, controls))
     };
 
     if let Some(priority) = config.rt_priority {

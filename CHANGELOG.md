@@ -5,6 +5,12 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+### Added
+- Mixer controls of the card (gain, pad, mute, phantom power, whatever ALSA offers) as a small
+  web page (`/`) and a REST API (`GET` and `PUT /api/controls`) on the web port.
+  `GATEWAY_CONTROLS` (`ro` by default, `rw`, `off`), `GATEWAY_CONTROLS_PHANTOM` (off by default,
+  every request must confirm), `GATEWAY_CONTROLS_DEVICE`. Not tested against a real card yet.
+
 ## [0.1.5] - 2026-12-31
 
 ### Added

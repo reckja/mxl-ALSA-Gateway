@@ -6,6 +6,7 @@
 
 pub mod capture;
 pub mod config;
+pub mod controls;
 pub mod convert;
 pub mod engine;
 pub mod groups;
