@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "mxl-alsa-gateway"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "alsa",
  "libc",

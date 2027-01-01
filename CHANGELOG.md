@@ -5,6 +5,8 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+## [0.1.6] - 2027-01-01
+
 ### Added
 - Mixer controls of the card (gain, pad, mute, phantom power, whatever ALSA offers) as a small
   web page (`/`) and a REST API (`GET` and `PUT /api/controls`) on the web port.
