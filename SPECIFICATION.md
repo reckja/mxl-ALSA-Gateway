@@ -271,8 +271,8 @@ web server, and the mixer is opened for each request.
 - **Setting `GATEWAY_CONTROLS`:** `ro` (default), `rw` or `off`. `ro` shows the values and
   refuses every write (403). `off` hides the page and the API (404).
 - **Setting `GATEWAY_CONTROLS_PHANTOM`:** `off` (default) or `on`. Phantom power (a control
-  whose name contains `phantom` or `48v`) can only be switched with `rw` and `on`, and
-  every request needs `"confirm": true`.
+  whose name contains `phantom` or `48v`) can always be switched **off** with `rw`. Switching
+  it **on** needs `on` and `"confirm": true` in the request.
 - **Setting `GATEWAY_CONTROLS_DEVICE`:** the control device, default derived from
   `ALSA_DEVICE` (`hw:CARD=Example,DEV=0` gives `hw:CARD=Example`).
 - **`GET /api/controls`:** `{card, write, phantom, controls: [{id, name, direction, kind,
@@ -285,8 +285,9 @@ web server, and the mixer is opened for each request.
 - **`GET /` and `GET /ui`:** a small web page with knobs and switches for these controls.
   It has no external resources.
 - Enumerated controls (for example an impedance choice) are not shown yet.
-- NMOS: IS-12 with MS-05-02 (`NcGain`) fits this, but `mxl-nmos` has no IS-12 yet. The API
-  above is built so that such a model can sit on the same controls later.
+- NMOS: not decided. IS-12 with MS-05-02 (`NcGain`) would fit, but `mxl-nmos` has no IS-12
+  yet, and the team has to discuss it first. An API token for writes is planned for later, not
+  now.
 - The web port has no login. Anyone who can reach it can read the controls, and with `rw`
   write them. Keep the port inside the facility network.
 
