@@ -5,6 +5,11 @@ versions follow Semantic Versioning. Versions below 1.0.0 may change settings.
 
 ## [Unreleased]
 
+### Changed
+- Phantom power can always be switched off with `GATEWAY_CONTROLS=rw`, without the phantom setting
+  and without a confirmation; switching it on still needs both.
+- The controls page shows the preamp first: capture before playback, then gain, phantom, pad, mute.
+
 ### Documented
 - 8 hour run with `PLAYBACK_DELAY_SAMPLES=144` (README): 18.7 ms, one short underrun with two late blocks.
 

@@ -52,7 +52,7 @@ important ones:
 | `PLAYBACK_DELAY_SAMPLES` | playback: how far behind the clock the flows are read (default 480, raised per source to its commit size, at most what the flow keeps for readers; **about 144 for a source on the same host that writes blocks of 48 samples, about 2880 for a source on another host**) |
 | `GATEWAY_RT_PRIORITY` | real-time priority 1 to 49 (default off) |
 | `GATEWAY_CONTROLS` | mixer controls of the card on the web port: `ro` (default), `rw` (may change them) or `off` |
-| `GATEWAY_CONTROLS_PHANTOM` | `on` allows phantom power (needs `rw`; every request must confirm), default `off` |
+| `GATEWAY_CONTROLS_PHANTOM` | `on` allows switching phantom power **on** (needs `rw`; the request must confirm), default `off`; switching it off is always allowed with `rw` |
 | `GATEWAY_CONTROLS_DEVICE` | control device of the card, default from `ALSA_DEVICE` |
 | `GATEWAY_CPU_PINNING` | audio threads on their own CPUs (default off; switch on where the container has CPUs of its own) |
 

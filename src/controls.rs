@@ -1,8 +1,9 @@
 //! The mixer controls of the card (gain, phantom power, pad, mute …) as seen by ALSA,
 //! for the web page and the REST API.
 //!
-//! Reading is on by default, writing needs `GATEWAY_CONTROLS=rw`, and phantom power
-//! needs `GATEWAY_CONTROLS_PHANTOM=on` and an explicit confirmation in every request.
+//! Reading is on by default, writing needs `GATEWAY_CONTROLS=rw`. Switching phantom power
+//! off is always allowed; switching it on needs `GATEWAY_CONTROLS_PHANTOM=on` and an
+//! explicit confirmation in the request.
 
 use alsa::mixer::{Mixer, Selem, SelemChannelId};
 use serde_json::{json, Value};
@@ -156,6 +157,7 @@ impl Controls {
                 json!({
                     "card": self.card,
                     "write": self.mode == Mode::ReadWrite,
+                    // phantom power may be switched on (off is always allowed)
                     "phantom": self.mode == Mode::ReadWrite && self.phantom_allowed,
                     "controls": list.iter().map(Control::to_json).collect::<Vec<_>>(),
                 }),
@@ -202,11 +204,13 @@ impl Controls {
         let Some(control) = list.iter().find(|c| c.id == id) else {
             return (404, json!({"error": "no such control"}));
         };
-        if control.class == Class::Phantom {
+        // Switching phantom power off is always fine; switching it on needs the setting and
+        // a confirmation in the request.
+        if control.class == Class::Phantom && values.iter().any(|v| *v != 0) {
             if !self.phantom_allowed {
                 return (
                     403,
-                    json!({"error": "phantom power is not allowed (GATEWAY_CONTROLS_PHANTOM=on)"}),
+                    json!({"error": "switching phantom power on is not allowed (GATEWAY_CONTROLS_PHANTOM=on)"}),
                 );
             }
             if request.get("confirm").and_then(Value::as_bool) != Some(true) {
@@ -510,7 +514,15 @@ mod tests {
         assert_eq!(c.put(&on).0, 409, "no confirmation");
         let (code, body) = c.put(&confirmed);
         assert_eq!((code, &body["values"]), (200, &json!([1, 1])));
-        // switching it off needs the same care: the request is the same shape
-        assert_eq!(c.put(&format!(r#"{{"id":"{id}","values":[0]}}"#)).0, 409);
+        // switching it off needs neither the setting nor a confirmation
+        let off = format!(r#"{{"id":"{id}","values":[0]}}"#);
+        assert_eq!(c.put(&off).0, 200);
+        let locked = controls(Mode::ReadWrite, false);
+        assert_eq!(
+            locked.put(&off).0,
+            200,
+            "off is allowed without the setting"
+        );
+        assert_eq!(locked.put(&on).0, 403, "on is not");
     }
 }

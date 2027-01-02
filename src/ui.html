@@ -54,7 +54,7 @@ async function load() {
     if (!r.ok) { say(j.error || "no controls", true); return; }
     state = j;
     document.getElementById("card").textContent = j.card;
-    say(j.write ? (j.phantom ? "" : "Phantom power is locked (GATEWAY_CONTROLS_PHANTOM).")
+    say(j.write ? (j.phantom ? "" : "Phantom power can be switched off here, not on (GATEWAY_CONTROLS_PHANTOM=on).")
                 : "Read-only. Set GATEWAY_CONTROLS=rw to change controls.");
     render();
   } catch (e) { say("The gateway does not answer.", true); }
@@ -144,13 +144,13 @@ function toggle(c, write) {
   const b = document.createElement("button"); const phantom = c.class === "phantom";
   const on = () => c.values.every(x => x === 1);
   const paint = () => { b.className = (on() ? "on " : "") + (phantom ? "phantom" : ""); b.textContent = phantom ? (on() ? "+48 V on" : "+48 V off") : (on() ? "On" : "Off"); b.setAttribute("aria-pressed", on()); };
-  b.disabled = !write || (phantom && !state.phantom); paint();
+  b.disabled = !write || (phantom && !state.phantom && !on()); paint();
   const apply = async confirm => { busy++; try { await send(c, [on() ? 0 : 1], confirm); } finally { busy--; } render(); };
   b.onclick = () => {
-    if (!phantom) return apply(false);
+    if (!phantom || on()) return apply(false);
     const ask = document.createElement("div"); ask.className = "confirm";
     ask.innerHTML = "<span></span><div></div>";
-    ask.firstChild.textContent = on() ? "Switch 48 V off?" : "Switch 48 V on? Unplug ribbon microphones first.";
+    ask.firstChild.textContent = "Switch 48 V on? Unplug ribbon microphones first.";
     const yes = document.createElement("button"), no = document.createElement("button");
     yes.className = no.className = "ghost"; yes.textContent = "Confirm"; no.textContent = "Cancel";
     yes.onclick = () => apply(true); no.onclick = () => { ask.remove(); b.hidden = false; busy--; };
@@ -162,7 +162,11 @@ function toggle(c, write) {
 function render() {
   if (!state || busy) return;
   main.replaceChildren();
-  const list = state.controls.slice().sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
+  // preamp first: capture before playback, then gain, phantom, pad, mute, the rest
+  const rank = {gain: 0, phantom: 1, pad: 2, mute: 3, other: 4};
+  const list = state.controls.slice().sort((a, b) =>
+    (a.direction === "capture" ? 0 : 1) - (b.direction === "capture" ? 0 : 1) ||
+    rank[a.class] - rank[b.class] || a.name.localeCompare(b.name, undefined, {numeric: true}));
   if (!list.length) say("The card has no mixer controls.", false);
   for (const c of list) {
     const card = document.createElement("section"); card.className = "card";
